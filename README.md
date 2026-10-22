@@ -62,6 +62,10 @@ Changes made through `/plugin` are applied to the open thread right away, and it
 
 Remote Control needs a claude.ai subscription login and isn't available when the adapter itself runs inside a cloud session.
 
+## Releasing a new version
+
+Bump `version` in `package.json` (for example to `0.94.0-plus.2`) and push to `main`. The Release workflow builds, tests, packs, and publishes a GitHub release tagged `v<version>` with the `.tgz` attached. It does nothing when a release for that version already exists, and it can also be run by hand from the Actions tab.
+
 ---
 
 # ACP adapter for the Claude Agent SDK
