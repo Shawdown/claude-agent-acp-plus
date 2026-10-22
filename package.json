@@ -1,6 +1,6 @@
 {
   "name": "@agentclientprotocol/claude-agent-acp",
-  "version": "0.94.0-plus.1",
+  "version": "0.94.0-plus.2",
   "description": "Claude Agent ACP adapter with /plugin and /rc support for Zed (fork of agentclientprotocol/claude-agent-acp)",
   "main": "dist/lib.js",
   "types": "dist/lib.d.ts",
@@ -64,7 +64,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.0.0",
-    "@anthropic-ai/claude-agent-sdk": "0.3.303",
+    "@anthropic-ai/claude-agent-sdk": "0.3.308",
     "diff": "9.0.0",
     "zod": "4.6.7"
   },
