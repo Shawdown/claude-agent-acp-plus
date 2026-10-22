@@ -79,6 +79,10 @@ Changes made through `/plugin` are applied to the open thread right away, and it
 
 Remote Control needs a claude.ai subscription login and isn't available when the adapter itself runs inside a cloud session.
 
+## Editing previous messages
+
+The adapter accepts a truncate request (`_claudeCodePlus/truncate`, advertised under `agentCapabilities._meta.claudeCodePlus`) that rewinds the conversation to just before a given user message. Stock Zed doesn't send it, so its **Edit** button stays disabled for this agent. The [zed-claude-code-plus](https://github.com/Shawdown/zed-claude-code-plus) build of Zed does: editing a message, including one from a reopened thread, restores the files Zed checkpointed and resends the edited prompt from that point.
+
 ## Releasing a new version
 
 Bump `version` in `package.json` (for example to `0.94.0-plus.2`) and push to `main`. The Release workflow builds, tests, packs, and publishes a GitHub release tagged `v<version>` with the `.tgz` attached. It does nothing when a release for that version already exists, and it can also be run by hand from the Actions tab.
