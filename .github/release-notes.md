@@ -1,4 +1,4 @@
-Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the conversation and session commands of the terminal app (`/rewind`, `/branch`, `/fork`, `/export`, `/diff`, `/add-dir`, `/cd`, `/memory`, `/skills`, `/tasks`, `/status`, `/btw`, `/subtask`). The package is attached below as a `.tgz` file.
+Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the conversation and session commands of the terminal app (`/clear`, `/rewind`, `/branch`, `/fork`, `/export`, `/diff`, `/add-dir`, `/cd`, `/memory`, `/skills`, `/tasks`, `/status`, `/btw`, `/subtask`). The package is attached below as a `.tgz` file.
 
 ## Install
 
@@ -55,6 +55,7 @@ To update, download the newer release and run the `npm install -g` command again
 | `/plugin reload`                                                                      | Reload plugins from disk into the current thread                                                                 |
 | `/plugin help`                                                                        | Command reference                                                                                                |
 | `/rc [session name]`, `/rc off`                                                       | Short form of `/remote-control`: continue the thread from claude.ai/code or the Claude mobile app, or disconnect |
+| `/clear`                                                                              | Start a fresh conversation in this thread, keeping the model, mode, and settings (aliases `/reset`, `/new`)      |
 | `/rewind`                                                                             | List earlier prompts with how much code changed since each                                                       |
 | `/rewind <n> [both\|code\|conversation]`                                              | Restore the files and/or the conversation to before prompt `n` (aliases `/undo`, `/checkpoint`)                  |
 | `/branch [name]`                                                                      | Save a copy of the conversation at this point and keep going here in another direction                           |
@@ -72,6 +73,6 @@ To update, download the newer release and run the `npm install -g` command again
 
 Changes made through `/plugin` are applied to the open thread right away, and its slash command list is refreshed. Plugins whose marketplace installs them by running a command must be installed from a terminal with `claude plugin install`, so the command can be reviewed and confirmed.
 
-`/rewind` with the conversation restarts Claude at the chosen point, but Zed keeps showing the later messages in the thread, since an agent can't remove them from Zed's view. `/branch` and `/fork` copies can be opened from Zed's thread history with **Import Threads**, or with `claude --resume <id>` in a terminal. `/fork` needs the workspace to have been trusted once in the terminal app.
+`/clear` and `/rewind` with the conversation restart Claude, but Zed keeps showing the earlier messages in the thread, since an agent can't remove them from Zed's view. `/branch` and `/fork` copies can be opened from Zed's thread history with **Import Threads**, or with `claude --resume <id>` in a terminal. `/fork` needs the workspace to have been trusted once in the terminal app.
 
 Remote Control needs a claude.ai subscription login and isn't available when the adapter itself runs inside a cloud session.
