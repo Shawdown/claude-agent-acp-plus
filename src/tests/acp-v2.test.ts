@@ -5,6 +5,7 @@
  * schema, so a malformed v2 message fails the test.
  */
 import { PLUGIN_AVAILABLE_COMMAND } from "../plugin-command.js";
+import { EXTRA_AVAILABLE_COMMANDS } from "../extra-commands.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
@@ -382,6 +383,11 @@ const SESSION_COMMANDS: v2.AvailableCommand[] = [
     description: PLUGIN_AVAILABLE_COMMAND.description,
     input: { type: "text", hint: PLUGIN_AVAILABLE_COMMAND.input!.hint },
   },
+  ...EXTRA_AVAILABLE_COMMANDS.map((command) => ({
+    name: command.name,
+    description: command.description,
+    ...(command.input ? { input: { type: "text" as const, hint: command.input.hint } } : {}),
+  })),
 ];
 
 describe("ACP v2 sessions", () => {

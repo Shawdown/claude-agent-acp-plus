@@ -64,6 +64,7 @@ import {
   FastModeDisabledReason,
   FastModeState,
   filterEscalatingDefaultMode,
+  forkSession as forkClaudeSession,
   getSessionMessages,
   HookCallback,
   listSessions,
@@ -337,6 +338,16 @@ import {
   type PluginCommand,
 } from "./plugin-command.js";
 import {
+  EXTRA_AVAILABLE_COMMANDS,
+  parseExtraCommand,
+  runExtraCommand,
+  subtaskPrompt,
+  userPromptsFromMessages,
+  type BackgroundTask,
+  type ExtendedQuery,
+  type ExtraCommand,
+} from "./extra-commands.js";
+import {
   MODE_CONFIG_ID,
   resolveInitialPermissionMode,
   SessionModeManager,
@@ -607,6 +618,12 @@ function parseRemoteControlCommand(prompt: PromptRequest["prompt"]): RemoteContr
   const argument = match[1]?.trim();
   if (argument?.toLowerCase() === "off") return { action: "disconnect" };
   return argument ? { action: "connect", name: argument } : { action: "connect" };
+}
+
+function parseExtraPrompt(prompt: PromptRequest["prompt"]): ExtraCommand | null {
+  const [first] = prompt;
+  if (prompt.length !== 1 || first?.type !== "text") return null;
+  return parseExtraCommand(first.text);
 }
 
 function parsePluginPrompt(prompt: PromptRequest["prompt"]): PluginCommand | null {
@@ -1137,6 +1154,9 @@ export type Session = {
    *  closing), so a prompt that was still starting ends cancelled. */
   tornDown?: boolean;
   cwd: string;
+  backgroundTaskList?: BackgroundTask[];
+  addedDirectories?: string[];
+  lastSideQuestion?: { question: string; answer: string };
   /** Serialized snapshot of session-defining params (cwd, mcpServers, skills)
    *  used to detect when loadSession/resumeSession is called with changed values. */
   sessionFingerprint: string;
@@ -3858,6 +3878,35 @@ export class ClaudeAcpAgent {
       return;
     }
 
+    const extraCommand = parseExtraPrompt(params.prompt);
+    if (
+      extraCommand &&
+      !claudeCodeOffersCommand(
+        await session.query.supportedCommands(),
+        session.terminalSlashCommands,
+        extraCommand.name,
+      )
+    ) {
+      if (extraCommand.name === "subtask" && extraCommand.args) {
+        params = { ...params, prompt: [{ type: "text", text: subtaskPrompt(extraCommand.args) }] };
+      } else {
+        if (
+          this.foregroundWork.has(params.sessionId) ||
+          (session.turnQueue ?? []).some((turn) => !turn.settled)
+        ) {
+          throw RequestError.invalidRequest(
+            undefined,
+            `/${extraCommand.name} can't run while Claude is working. Try again when the turn ends.`,
+          );
+        }
+        if (session.remoteControlCommand) await session.remoteControlCommand.catch(() => {});
+        events.inserted(randomUUID());
+        await this.runExtraCommand(params.sessionId, session, extraCommand);
+        events.ended({ stopReason: "end_turn" });
+        return;
+      }
+    }
+
     const subscriptionGuard = this.runClaudeSubscriptionGuard(params.sessionId, session);
     if (subscriptionGuard) await subscriptionGuard;
 
@@ -3958,6 +4007,109 @@ export class ClaudeAcpAgent {
   }
 
   pluginCliRunner?: CliRunner;
+  gitRunner?: CliRunner;
+  claudeRunner?: CliRunner;
+
+  private async runExtraCommand(
+    sessionId: string,
+    session: Session,
+    command: ExtraCommand,
+  ): Promise<void> {
+    const env = (session.creationParams?._meta as NewSessionMeta | undefined)?.claudeCode?.options
+      ?.env;
+    const abort = new AbortController();
+    const bundledClaude = createCliRunner(claudeCliPath, env);
+    const pathClaude = createCliRunner(async () => "claude", env);
+    let text: string;
+    let refreshCommands = false;
+    try {
+      const outcome = await runExtraCommand(command, {
+        sessionId,
+        cwd: session.cwd,
+        query: session.query as unknown as ExtendedQuery,
+        signal: abort.signal,
+        runGit: this.gitRunner ?? createCliRunner(async () => "git", env),
+        runClaude:
+          this.claudeRunner ??
+          (async (args, cwd, signal) => {
+            const result = await pathClaude(args, cwd, signal);
+            return result.code !== 0 && /ENOENT/.test(result.stderr)
+              ? bundledClaude(args, cwd, signal)
+              : result;
+          }),
+        userPrompts: async () =>
+          userPromptsFromMessages(await getSessionMessages(sessionId, { dir: session.cwd })),
+        rewindConversation: (previousUuid) =>
+          this.rewindSessionConversation(sessionId, session, previousUuid),
+        forkSession: (title) => forkClaudeSession(sessionId, { dir: session.cwd, title }),
+        changeCwd: (cwd) => {
+          session.cwd = cwd;
+          if (session.creationParams) session.creationParams = { ...session.creationParams, cwd };
+        },
+        addedDirectories: () => session.addedDirectories ?? [],
+        addDirectory: (directory) => {
+          session.addedDirectories = [...(session.addedDirectories ?? []), directory];
+          if (session.creationParams) {
+            session.creationParams = {
+              ...session.creationParams,
+              additionalDirectories: [
+                ...(session.creationParams.additionalDirectories ?? []),
+                directory,
+              ],
+            };
+          }
+        },
+        backgroundTasks: () => session.backgroundTaskList ?? [],
+        lastSideQuestion: () => session.lastSideQuestion,
+        rememberSideQuestion: (entry) => {
+          session.lastSideQuestion = entry;
+        },
+        logError: (message) => this.logger.error(message),
+      });
+      text = outcome.markdown;
+      refreshCommands = outcome.refreshCommands ?? false;
+    } catch (error) {
+      this.logger.error(`Failed to run /${command.name}: ${error}`);
+      text = `Could not run /${command.name}: ${error instanceof Error ? error.message : error}`;
+    }
+    await this.client.sessionUpdate({
+      sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+    });
+    if (refreshCommands) {
+      await this.sendAvailableCommandsUpdate(sessionId).catch((error) =>
+        this.logger.error(`Failed to send available commands after /${command.name}: ${error}`),
+      );
+    }
+  }
+
+  private async rewindSessionConversation(
+    sessionId: string,
+    session: Session,
+    previousUuid: string,
+  ): Promise<void> {
+    const creationParams = session.creationParams;
+    if (!creationParams) throw new Error("This thread can't be restarted at an earlier point.");
+    this.logger.log(`Rewinding Claude session ${sessionId} to ${previousUuid}`);
+    this.closeQueryStream(session);
+    try {
+      await this.createSession(
+        { ...creationParams, cwd: session.cwd },
+        {
+          resume: sessionId,
+          resumeSessionAt: previousUuid,
+          permissionMode: session.modes.currentModeId as PermissionMode,
+        },
+      );
+    } catch (error) {
+      if (!this.sessions[sessionId]) this.sessions[sessionId] = session;
+      throw error;
+    }
+    const rewound = this.sessions[sessionId];
+    if (rewound && session.addedDirectories?.length) {
+      rewound.addedDirectories = session.addedDirectories;
+    }
+  }
 
   private async runPluginCommand(
     sessionId: string,
@@ -6813,6 +6965,7 @@ export class ClaudeAcpAgent {
               case "control_request_progress":
                 break;
               case "background_tasks_changed":
+                session.backgroundTaskList = message.tasks;
                 await asyncTasks.backgroundTasksChanged(message.tasks);
                 // A level signal: the full live background-task set on every
                 // membership change, with REPLACE semantics. Used only to
@@ -11081,6 +11234,7 @@ export class ClaudeAcpAgent {
     params: NewSessionRequest,
     creationOpts: {
       resume?: string;
+      resumeSessionAt?: string;
       forkSession?: boolean;
       publicSessionId?: string;
       permissionMode?: PermissionMode;
@@ -11362,7 +11516,7 @@ export class ClaudeAcpAgent {
       // Claude Code uses the same checkpoint store for /rewind. Enable it only
       // for clients that negotiated per-turn file-change reports; this avoids
       // snapshot I/O for every other session.
-      ...(fileChangeReporter ? { enableFileCheckpointing: true } : {}),
+      enableFileCheckpointing: true,
       ...(settings && { settings }),
       env,
       // Override certain fields that must be controlled by ACP
@@ -11510,6 +11664,9 @@ export class ClaudeAcpAgent {
         ],
       },
       ...(creationOpts.resume !== undefined && { resume: creationOpts.resume }),
+      ...(creationOpts.resumeSessionAt !== undefined && {
+        resumeSessionAt: creationOpts.resumeSessionAt,
+      }),
       ...(creationOpts.forkSession !== undefined && { forkSession: creationOpts.forkSession }),
       abortController,
     };
@@ -12781,6 +12938,9 @@ function getAvailableSlashCommands(
     ...advertised,
     MCP_AVAILABLE_COMMAND,
     PLUGIN_AVAILABLE_COMMAND,
+    ...EXTRA_AVAILABLE_COMMANDS.filter(
+      (command) => !claudeCodeOffersCommand(commands, terminalCommands, command.name),
+    ),
     ...remoteControlCommands.filter(
       (command) => !claudeCodeOffersCommand(commands, terminalCommands, command.name),
     ),

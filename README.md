@@ -1,6 +1,6 @@
 # Claude Agent ACP Plus
 
-A fork of [agentclientprotocol/claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) that adds `/plugin` and `/rc` to Claude Code threads in Zed and other ACP clients.
+A fork of [agentclientprotocol/claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) that adds `/plugin`, `/rc`, and the conversation and session commands of the terminal app to Claude Code threads in Zed and other ACP clients.
 
 ## Install
 
@@ -57,8 +57,24 @@ To update, download the newer release and run the `npm install -g` command again
 | `/plugin reload`                                                                      | Reload plugins from disk into the current thread                                                                 |
 | `/plugin help`                                                                        | Command reference                                                                                                |
 | `/rc [session name]`, `/rc off`                                                       | Short form of `/remote-control`: continue the thread from claude.ai/code or the Claude mobile app, or disconnect |
+| `/rewind`                                                                             | List earlier prompts with how much code changed since each                                                       |
+| `/rewind <n> [both\|code\|conversation]`                                              | Restore the files and/or the conversation to before prompt `n` (aliases `/undo`, `/checkpoint`)                  |
+| `/branch [name]`                                                                      | Save a copy of the conversation at this point and keep going here in another direction                           |
+| `/fork [prompt]`                                                                      | Copy the conversation into a new background session (`claude agents`); with a prompt it starts working           |
+| `/export [file]`                                                                      | Save the conversation as plain text, to the working directory by default                                         |
+| `/diff [path]`                                                                        | Uncommitted changes in the working tree, with untracked files                                                    |
+| `/add-dir [path]`                                                                     | Give this thread access to another directory, or list the working directories                                    |
+| `/cd <path>`                                                                          | Move this thread to another working directory, keeping the conversation                                          |
+| `/memory`, `/memory auto on\|off`                                                     | CLAUDE.md files and auto memory status; toggle auto memory for this thread                                       |
+| `/skills [filter]`                                                                    | Available skills with source, state, and token cost                                                              |
+| `/tasks`, `/tasks output\|stop <task>`                                                | Background tasks; show a task's latest output or stop it (alias `/bashes`)                                       |
+| `/status`                                                                             | Version, model, account, and connectivity                                                                        |
+| `/btw <question>`                                                                     | Ask a side question that isn't added to the conversation; `/btw` alone shows the last answer                     |
+| `/subtask <task>`                                                                     | Start a forked subagent that inherits the conversation and reports back when done                                |
 
 Changes made through `/plugin` are applied to the open thread right away, and its slash command list is refreshed. Plugins whose marketplace installs them by running a command must be installed from a terminal with `claude plugin install`, so the command can be reviewed and confirmed.
+
+`/rewind` with the conversation restarts Claude at the chosen point, but Zed keeps showing the later messages in the thread, since an agent can't remove them from Zed's view. `/branch` and `/fork` copies can be opened from Zed's thread history with **Import Threads**, or with `claude --resume <id>` in a terminal. `/fork` needs the workspace to have been trusted once in the terminal app.
 
 Remote Control needs a claude.ai subscription login and isn't available when the adapter itself runs inside a cloud session.
 

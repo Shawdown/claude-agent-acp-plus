@@ -1,3 +1,4 @@
+import { EXTRA_AVAILABLE_COMMANDS } from "../extra-commands.js";
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from "vitest";
 import { spawn, spawnSync } from "child_process";
 import {
@@ -12721,6 +12722,7 @@ describe("terminal slash command filtering", () => {
       "compact",
       "mcp",
       "plugin",
+      ...EXTRA_AVAILABLE_COMMANDS.map((command) => command.name),
     ]);
   });
 
@@ -12894,6 +12896,7 @@ describe("skill commands in available_commands_update", () => {
       ["mcp:review", undefined],
       ["mcp", undefined],
       ["plugin", undefined],
+      ...EXTRA_AVAILABLE_COMMANDS.map((command) => [command.name, undefined]),
     ]);
   });
 
@@ -12919,6 +12922,7 @@ describe("skill commands in available_commands_update", () => {
       ["mcp:review", undefined],
       ["mcp", undefined],
       ["plugin", undefined],
+      ...EXTRA_AVAILABLE_COMMANDS.map((command) => [command.name, undefined]),
     ]);
   });
 });
