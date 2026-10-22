@@ -47,7 +47,7 @@ export const AIR_ONLY_META_KEYS = new Set([
 export const AIR_ONLY_CLAUDE_CODE_KEYS = new Set(["title", "subagent", "skill", "skillPath"]);
 
 /** The names of the commands that the adapter adds to `available_commands_update`. */
-export const ADAPTER_COMMANDS = new Set(["mcp"]);
+export const ADAPTER_COMMANDS = new Set(["mcp", "plugin"]);
 
 /** The tool call fields that an update replaces as a whole. */
 const REPLACED_FIELDS = [

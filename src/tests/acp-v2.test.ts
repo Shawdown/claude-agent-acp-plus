@@ -4,6 +4,7 @@
  * response, session update, and elicitation it receives against the v2
  * schema, so a malformed v2 message fails the test.
  */
+import { PLUGIN_AVAILABLE_COMMAND } from "../plugin-command.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
@@ -375,6 +376,11 @@ const SESSION_COMMANDS: v2.AvailableCommand[] = [
     name: "mcp",
     description: "Show the MCP servers and their status, or reconnect, enable, or disable a server",
     input: { type: "text", hint: "[reconnect|enable|disable [<server>|all]]" },
+  },
+  {
+    name: PLUGIN_AVAILABLE_COMMAND.name,
+    description: PLUGIN_AVAILABLE_COMMAND.description,
+    input: { type: "text", hint: PLUGIN_AVAILABLE_COMMAND.input!.hint },
   },
 ];
 

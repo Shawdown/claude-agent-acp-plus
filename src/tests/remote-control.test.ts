@@ -128,9 +128,9 @@ describe("/remote-control", () => {
   });
 
   it.each([
-    ["/rc", []],
     ["/remote-control", [{ name: "remote-control", description: "", argumentHint: "" }]],
-  ])("leaves %s to Claude Code", async (command, advertised) => {
+    ["/rc", [{ name: "remote-control", description: "", argumentHint: "" }]],
+  ])("leaves %s to Claude Code when Claude Code offers it", async (command, advertised) => {
     const enableRemoteControl = vi.fn(async () => ({}));
     const push = vi.fn();
     async function* noMessages() {}

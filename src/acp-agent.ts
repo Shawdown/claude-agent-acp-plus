@@ -328,6 +328,15 @@ import { formatUsageResponse, isUsageCommandText, parseUsageResponse } from "./u
 export { DEFAULT_AGENT_ID } from "./session-config-ids.js";
 import { MCP_AVAILABLE_COMMAND, parseMcpCommand, runMcpCommand } from "./mcp-command.js";
 import {
+  PLUGIN_AVAILABLE_COMMAND,
+  PLUGIN_COMMAND_NAME,
+  createCliRunner,
+  parsePluginCommand,
+  runPluginCommand,
+  type CliRunner,
+  type PluginCommand,
+} from "./plugin-command.js";
+import {
   MODE_CONFIG_ID,
   resolveInitialPermissionMode,
   SessionModeManager,
@@ -583,6 +592,7 @@ function supportsRemoteControl(query: Query): query is RemoteControlQuery {
 }
 
 const REMOTE_CONTROL_COMMAND_NAME = "remote-control";
+const REMOTE_CONTROL_ALIAS_NAME = "rc";
 
 type RemoteControlCommand = { action: "connect"; name?: string } | { action: "disconnect" };
 
@@ -592,11 +602,17 @@ type RemoteControlCommand = { action: "connect"; name?: string } | { action: "di
 function parseRemoteControlCommand(prompt: PromptRequest["prompt"]): RemoteControlCommand | null {
   const [first] = prompt;
   if (prompt.length !== 1 || first?.type !== "text") return null;
-  const match = /^\/remote-control(?:\s+([\s\S]*))?$/.exec(first.text.trim());
+  const match = /^\/(?:remote-control|rc)(?:\s+([\s\S]*))?$/.exec(first.text.trim());
   if (!match) return null;
   const argument = match[1]?.trim();
   if (argument?.toLowerCase() === "off") return { action: "disconnect" };
   return argument ? { action: "connect", name: argument } : { action: "connect" };
+}
+
+function parsePluginPrompt(prompt: PromptRequest["prompt"]): PluginCommand | null {
+  const [first] = prompt;
+  if (prompt.length !== 1 || first?.type !== "text") return null;
+  return parsePluginCommand(first.text);
 }
 
 /** A top-level message a person typed in another client of the session, such
@@ -3824,6 +3840,24 @@ export class ClaudeAcpAgent {
       return;
     }
 
+    const pluginCommand = parsePluginPrompt(params.prompt);
+    if (pluginCommand) {
+      if (
+        this.foregroundWork.has(params.sessionId) ||
+        (session.turnQueue ?? []).some((turn) => !turn.settled)
+      ) {
+        throw RequestError.invalidRequest(
+          undefined,
+          "Plugins can't be changed while Claude is working. Try again when the turn ends.",
+        );
+      }
+      if (session.remoteControlCommand) await session.remoteControlCommand.catch(() => {});
+      events.inserted(randomUUID());
+      await this.runPluginCommand(params.sessionId, session, pluginCommand);
+      events.ended({ stopReason: "end_turn" });
+      return;
+    }
+
     const subscriptionGuard = this.runClaudeSubscriptionGuard(params.sessionId, session);
     if (subscriptionGuard) await subscriptionGuard;
 
@@ -3921,6 +3955,44 @@ export class ClaudeAcpAgent {
     await this.publishGoalFromPrompt(params.sessionId, firstText, promptUuid).catch((error) =>
       this.logger.error(`Session ${params.sessionId}: failed to publish the prompt's goal:`, error),
     );
+  }
+
+  pluginCliRunner?: CliRunner;
+
+  private async runPluginCommand(
+    sessionId: string,
+    session: Session,
+    command: PluginCommand,
+  ): Promise<void> {
+    const env = (session.creationParams?._meta as NewSessionMeta | undefined)?.claudeCode?.options
+      ?.env;
+    const run = this.pluginCliRunner ?? createCliRunner(claudeCliPath, env);
+    const abort = new AbortController();
+    let text: string;
+    let reloaded = false;
+    try {
+      const outcome = await runPluginCommand(command, {
+        run,
+        cwd: session.cwd ?? process.cwd(),
+        query: session.query,
+        signal: abort.signal,
+        logError: (message) => this.logger.error(message),
+      });
+      text = outcome.markdown;
+      reloaded = outcome.reloaded;
+    } catch (error) {
+      this.logger.error(`Failed to run /plugin: ${error}`);
+      text = `Could not run /plugin: ${error instanceof Error ? error.message : error}`;
+    }
+    await this.client.sessionUpdate({
+      sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+    });
+    if (reloaded) {
+      await this.sendAvailableCommandsUpdate(sessionId).catch((error) =>
+        this.logger.error(`Failed to send available commands after /plugin: ${error}`),
+      );
+    }
   }
 
   /** Connects Remote Control (again, if it is already on) or disconnects it. */
@@ -12653,13 +12725,24 @@ function getAvailableSlashCommands(
               "Continue this session from claude.ai/code or the Claude mobile app; `off` disconnects",
             input: { hint: "[session name | off]" },
           },
+          {
+            name: REMOTE_CONTROL_ALIAS_NAME,
+            description: "Alias for /remote-control",
+            input: { hint: "[session name | off]" },
+          },
         ]
       : [];
 
   // The adapter replaces the terminal text of `/mcp` and runs its actions,
   // even when Claude Code tags the command terminal-bound.
   const advertised = commands
-    .filter((command) => command.name !== "mcp" && !terminalCommands?.includes(command.name))
+    .filter(
+      (command) =>
+        command.name !== "mcp" &&
+        command.name !== PLUGIN_COMMAND_NAME &&
+        command.name !== "plugins" &&
+        !terminalCommands?.includes(command.name),
+    )
     .map((command) => {
       const input = command.argumentHint
         ? {
@@ -12697,6 +12780,7 @@ function getAvailableSlashCommands(
   return [
     ...advertised,
     MCP_AVAILABLE_COMMAND,
+    PLUGIN_AVAILABLE_COMMAND,
     ...remoteControlCommands.filter(
       (command) => !claudeCodeOffersCommand(commands, terminalCommands, command.name),
     ),

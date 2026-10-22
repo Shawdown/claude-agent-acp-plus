@@ -12720,6 +12720,7 @@ describe("terminal slash command filtering", () => {
     expect(commandsUpdate.availableCommands.map((c: { name: string }) => c.name)).toEqual([
       "compact",
       "mcp",
+      "plugin",
     ]);
   });
 
@@ -12892,6 +12893,7 @@ describe("skill commands in available_commands_update", () => {
       ["missing", undefined],
       ["mcp:review", undefined],
       ["mcp", undefined],
+      ["plugin", undefined],
     ]);
   });
 
@@ -12916,6 +12918,7 @@ describe("skill commands in available_commands_update", () => {
       ["missing", undefined],
       ["mcp:review", undefined],
       ["mcp", undefined],
+      ["plugin", undefined],
     ]);
   });
 });
