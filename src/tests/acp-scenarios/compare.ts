@@ -48,6 +48,7 @@ export const AIR_ONLY_CLAUDE_CODE_KEYS = new Set(["title", "subagent", "skill", 
 
 /** The names of the commands that the adapter adds to `available_commands_update`. */
 export const ADAPTER_COMMANDS = new Set([
+  "clear",
   "mcp",
   "plugin",
   "rewind",

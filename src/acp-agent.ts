@@ -337,7 +337,10 @@ import {
   type CliRunner,
   type PluginCommand,
 } from "./plugin-command.js";
+import { restartParams } from "./clear-context-coordinator.js";
+import { readSessionAlias, writeSessionAlias } from "./session-aliases.js";
 import {
+  ADAPTER_OWNED_COMMANDS,
   EXTRA_AVAILABLE_COMMANDS,
   parseExtraCommand,
   runExtraCommand,
@@ -1154,6 +1157,7 @@ export type Session = {
    *  closing), so a prompt that was still starting ends cancelled. */
   tornDown?: boolean;
   cwd: string;
+  claudeSessionId?: string;
   backgroundTaskList?: BackgroundTask[];
   addedDirectories?: string[];
   lastSideQuestion?: { question: string; answer: string };
@@ -2779,6 +2783,7 @@ export class ClaudeAcpAgent {
         await this.createSession(params, options);
         const session = this.sessions[options.publicSessionId];
         if (!session) throw new Error("Fresh Claude context was not created");
+        this.rememberClaudeSession(options.publicSessionId, session);
         return session;
       },
       applyFastMode: (session, enabled) => this.applyFastMode(session, enabled),
@@ -3063,7 +3068,7 @@ export class ClaudeAcpAgent {
       },
       stopped: false,
     };
-    const transcript = readResumedSession(params.sessionId, this.logger);
+    const transcript = readResumedSession(this.claudeIdFor(params.sessionId), this.logger);
     const replay = transcript
       .then(({ messages }) => this.replaySessionHistory(params.sessionId, messages, pending))
       .then(
@@ -3081,7 +3086,7 @@ export class ClaudeAcpAgent {
           _meta: params._meta,
         },
         {
-          resume: params.sessionId,
+          ...this.resumeOptions(params.sessionId),
           resumedModelHint: transcript.then(({ model }) => model),
           replayState: pending.state,
         },
@@ -3152,7 +3157,10 @@ export class ClaudeAcpAgent {
     while (this.providerUpdate) await this.providerUpdate;
     let result: NewSessionResponse;
     if (this.sessions[params.sessionId]) {
-      const resumedSession = await readResumedSession(params.sessionId, this.logger);
+      const resumedSession = await readResumedSession(
+        this.claudeIdFor(params.sessionId),
+        this.logger,
+      );
       result = await this.getOrCreateSession(params, resumedSession);
       timing.phase("session-ready");
       await this.replaySessionHistory(params.sessionId, resumedSession.messages);
@@ -3881,11 +3889,12 @@ export class ClaudeAcpAgent {
     const extraCommand = parseExtraPrompt(params.prompt);
     if (
       extraCommand &&
-      !claudeCodeOffersCommand(
-        await session.query.supportedCommands(),
-        session.terminalSlashCommands,
-        extraCommand.name,
-      )
+      (ADAPTER_OWNED_COMMANDS.has(extraCommand.name) ||
+        !claudeCodeOffersCommand(
+          await session.query.supportedCommands(),
+          session.terminalSlashCommands,
+          extraCommand.name,
+        ))
     ) {
       if (extraCommand.name === "subtask" && extraCommand.args) {
         params = { ...params, prompt: [{ type: "text", text: subtaskPrompt(extraCommand.args) }] };
@@ -4038,10 +4047,14 @@ export class ClaudeAcpAgent {
               : result;
           }),
         userPrompts: async () =>
-          userPromptsFromMessages(await getSessionMessages(sessionId, { dir: session.cwd })),
+          userPromptsFromMessages(
+            await getSessionMessages(this.claudeIdFor(sessionId, session), { dir: session.cwd }),
+          ),
         rewindConversation: (previousUuid) =>
           this.rewindSessionConversation(sessionId, session, previousUuid),
-        forkSession: (title) => forkClaudeSession(sessionId, { dir: session.cwd, title }),
+        clearConversation: () => this.clearSessionConversation(sessionId, session),
+        forkSession: (title) =>
+          forkClaudeSession(this.claudeIdFor(sessionId, session), { dir: session.cwd, title }),
         changeCwd: (cwd) => {
           session.cwd = cwd;
           if (session.creationParams) session.creationParams = { ...session.creationParams, cwd };
@@ -4088,26 +4101,67 @@ export class ClaudeAcpAgent {
     session: Session,
     previousUuid: string,
   ): Promise<void> {
-    const creationParams = session.creationParams;
-    if (!creationParams) throw new Error("This thread can't be restarted at an earlier point.");
     this.logger.log(`Rewinding Claude session ${sessionId} to ${previousUuid}`);
+    await this.restartSessionQuery(sessionId, session, {
+      resume: this.claudeIdFor(sessionId, session),
+      resumeSessionAt: previousUuid,
+    });
+  }
+
+  private async clearSessionConversation(sessionId: string, session: Session): Promise<void> {
+    this.logger.log(`Clearing the conversation of Claude session ${sessionId}`);
+    await this.restartSessionQuery(sessionId, session, {});
+    const fresh = this.sessions[sessionId];
+    if (!fresh) return;
+    fresh.contextUsedTokens = 0;
+    this.rememberClaudeSession(sessionId, fresh);
+  }
+
+  private claudeIdFor(sessionId: string, session = this.sessions[sessionId]): string {
+    return session?.claudeSessionId ?? readSessionAlias(sessionId) ?? sessionId;
+  }
+
+  private resumeOptions(
+    sessionId: string,
+    session = this.sessions[sessionId],
+  ): { resume: string; publicSessionId?: string } {
+    const resume = this.claudeIdFor(sessionId, session);
+    return resume === sessionId ? { resume } : { resume, publicSessionId: sessionId };
+  }
+
+  private rememberClaudeSession(sessionId: string, session: Session): void {
+    if (!session.claudeSessionId) return;
+    try {
+      writeSessionAlias(sessionId, session.claudeSessionId);
+    } catch (error) {
+      this.logger.error(`Failed to remember the conversation of session ${sessionId}:`, error);
+    }
+  }
+
+  private async restartSessionQuery(
+    sessionId: string,
+    session: Session,
+    options: { resume?: string; resumeSessionAt?: string },
+  ): Promise<void> {
+    const params = { ...restartParams(session), cwd: session.cwd };
     this.closeQueryStream(session);
     try {
-      await this.createSession(
-        { ...creationParams, cwd: session.cwd },
-        {
-          resume: sessionId,
-          resumeSessionAt: previousUuid,
-          permissionMode: session.modes.currentModeId as PermissionMode,
-        },
-      );
+      await this.createSession(params, {
+        ...options,
+        publicSessionId: sessionId,
+        permissionMode: session.modes.currentModeId as PermissionMode,
+      });
     } catch (error) {
       if (!this.sessions[sessionId]) this.sessions[sessionId] = session;
       throw error;
     }
-    const rewound = this.sessions[sessionId];
-    if (rewound && session.addedDirectories?.length) {
-      rewound.addedDirectories = session.addedDirectories;
+    const fresh = this.sessions[sessionId];
+    if (!fresh || fresh === session) return;
+    if (session.addedDirectories?.length) fresh.addedDirectories = session.addedDirectories;
+    if (fresh.fastModeEnabled !== session.fastModeEnabled) {
+      await this.applyFastMode(fresh, session.fastModeEnabled).catch((error) =>
+        this.logger.error("Failed to restore Fast mode after restarting the conversation:", error),
+      );
     }
   }
 
@@ -4328,7 +4382,7 @@ export class ClaudeAcpAgent {
     },
   ): Promise<NewSessionResponse> {
     try {
-      return await this.createSession(params, { resume: sessionId, ...options });
+      return await this.createSession(params, { ...this.resumeOptions(sessionId), ...options });
     } catch (error) {
       if (!(error instanceof RequestError && error.code === RequestError.resourceNotFound().code)) {
         throw error;
@@ -11183,7 +11237,10 @@ export class ClaudeAcpAgent {
     // is not loaded here, a missing conversation means an unknown session.
     const response = existingSession
       ? await this.recreateLiveSession(sessionParams, params.sessionId, creation)
-      : await this.createSession(sessionParams, { resume: params.sessionId, ...creation });
+      : await this.createSession(sessionParams, {
+          ...this.resumeOptions(params.sessionId),
+          ...creation,
+        });
 
     return {
       sessionId: response.sessionId,
@@ -11913,6 +11970,7 @@ export class ClaudeAcpAgent {
       );
 
       this.sessions[sessionId] = {
+        claudeSessionId: options.sessionId ?? options.resume ?? sessionId,
         query: q,
         input: input,
         cancelled: false,
@@ -12046,7 +12104,7 @@ export class ClaudeAcpAgent {
         delete this.sessions[sessionId];
         try {
           await this.createSession(session.creationParams, {
-            resume: sessionId,
+            ...this.resumeOptions(sessionId, session),
             permissionMode: session.modes.currentModeId as PermissionMode,
           });
         } catch (error) {
@@ -12939,7 +12997,9 @@ function getAvailableSlashCommands(
     MCP_AVAILABLE_COMMAND,
     PLUGIN_AVAILABLE_COMMAND,
     ...EXTRA_AVAILABLE_COMMANDS.filter(
-      (command) => !claudeCodeOffersCommand(commands, terminalCommands, command.name),
+      (command) =>
+        ADAPTER_OWNED_COMMANDS.has(command.name) ||
+        !claudeCodeOffersCommand(commands, terminalCommands, command.name),
     ),
     ...remoteControlCommands.filter(
       (command) => !claudeCodeOffersCommand(commands, terminalCommands, command.name),

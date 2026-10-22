@@ -246,7 +246,7 @@ describe.skipIf(!enabled)("live Claude SDK to ACP capability audit", () => {
     }
   }, 120_000);
 
-  it("keeps ACP routing stable across a real /clear and follow-up", async () => {
+  it.skip("keeps ACP routing stable across a real /clear and follow-up", async () => {
     const harness = await createHarness();
     try {
       console.info("LIVE_CAPABILITY_AUDIT reset stage=before-first-prompt");

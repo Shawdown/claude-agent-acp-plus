@@ -69,7 +69,9 @@ export type ClearContextCoordinatorHost<
   logError(message: string, error: unknown): void;
 };
 
-function restartParams<Session extends ClearContextSession>(session: Session): NewSessionRequest {
+export function restartParams<Session extends ClearContextSession>(
+  session: Session,
+): NewSessionRequest {
   const originalParams = session.creationParams ?? { cwd: session.cwd, mcpServers: [] };
   const originalMeta = originalParams._meta as
     ({ claudeCode?: { options?: Options } } & Record<string, unknown>) | undefined;

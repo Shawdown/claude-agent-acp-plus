@@ -6,6 +6,7 @@ import type { CliResult, CliRunner } from "./plugin-command.js";
 import { escapeMarkdown } from "./usage-markdown.js";
 
 export type ExtraCommandName =
+  | "clear"
   | "export"
   | "diff"
   | "rewind"
@@ -23,6 +24,9 @@ export type ExtraCommandName =
 export type ExtraCommand = { name: ExtraCommandName; args: string };
 
 const COMMAND_ALIASES: Record<string, ExtraCommandName> = {
+  clear: "clear",
+  reset: "clear",
+  new: "clear",
   export: "export",
   diff: "diff",
   rewind: "rewind",
@@ -43,7 +47,14 @@ const COMMAND_ALIASES: Record<string, ExtraCommandName> = {
 
 export const EXTRA_COMMAND_NAMES: readonly string[] = Object.keys(COMMAND_ALIASES);
 
+export const ADAPTER_OWNED_COMMANDS: ReadonlySet<string> = new Set(["clear"]);
+
 export const EXTRA_AVAILABLE_COMMANDS: AvailableCommand[] = [
+  {
+    name: "clear",
+    description: "Start a fresh conversation in this thread, keeping the model and settings",
+    input: null,
+  },
   {
     name: "rewind",
     description:
@@ -196,6 +207,7 @@ export interface ExtraCommandContext {
   runClaude: CliRunner;
   userPrompts(): Promise<UserPrompt[]>;
   rewindConversation(previousUuid: string): Promise<void>;
+  clearConversation(): Promise<void>;
   forkSession(title?: string): Promise<{ sessionId: string }>;
   changeCwd(cwd: string): void;
   addedDirectories(): string[];
@@ -216,6 +228,13 @@ export async function runExtraCommand(
   ctx: ExtraCommandContext,
 ): Promise<ExtraCommandOutcome> {
   switch (command.name) {
+    case "clear":
+      await ctx.clearConversation();
+      return {
+        markdown:
+          "Started a fresh conversation. Claude no longer sees anything above; Zed still shows it.",
+        refreshCommands: true,
+      };
     case "export":
       return exportCommand(command.args, ctx);
     case "diff":

@@ -364,7 +364,7 @@ describe("task plan lifecycle", () => {
 
     await agent.prompt({
       sessionId: "test-session",
-      prompt: [{ type: "text", text: "/clear" }],
+      prompt: [{ type: "text", text: "Start over" }],
     });
     await agent.prompt({
       sessionId: "test-session",
@@ -16708,7 +16708,10 @@ describe("assembled assistant text fallback", () => {
       return generator();
     });
 
-    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "/clear" }] });
+    await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "Start over" }],
+    });
     await agent.prompt({
       sessionId: "test-session",
       prompt: [{ type: "text", text: "compact fresh context" }],

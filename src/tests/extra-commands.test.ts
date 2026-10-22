@@ -38,6 +38,7 @@ function context(overrides: Partial<ExtraCommandContext> = {}): ExtraCommandCont
     runClaude: async () => ({ code: 0, stdout: "", stderr: "" }),
     userPrompts: async () => [],
     rewindConversation: vi.fn(async () => {}),
+    clearConversation: vi.fn(async () => {}),
     forkSession: vi.fn(async () => ({ sessionId: "fork-1" })),
     changeCwd: vi.fn(),
     addedDirectories: () => [],
@@ -320,6 +321,18 @@ describe("/tasks", () => {
     expect((await run("/tasks output t1", ctx)).markdown).toContain("PASS");
     await run("/tasks stop t1", ctx);
     expect(ctx.query.stopTask).toHaveBeenCalledWith("t1");
+  });
+});
+
+describe("/clear", () => {
+  it("starts a fresh conversation and refreshes the commands", async () => {
+    const ctx = context();
+    const outcome = await run("/clear", ctx);
+    expect(ctx.clearConversation).toHaveBeenCalledOnce();
+    expect(outcome.refreshCommands).toBe(true);
+    expect(outcome.markdown).toContain("fresh conversation");
+    expect(parseExtraCommand("/reset")).toEqual({ name: "clear", args: "" });
+    expect(parseExtraCommand("/new")).toEqual({ name: "clear", args: "" });
   });
 });
 
