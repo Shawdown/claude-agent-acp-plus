@@ -4,21 +4,19 @@ Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the
 
 Requires Node.js 22 or newer and the GitHub CLI (`gh`) signed in to an account that can read this private repo.
 
-1. Download the package from the latest release:
+1. Install the latest release:
 
-   ```sh
-   gh release download --repo Shawdown/claude-agent-acp-plus --pattern '*.tgz' --clobber
-   ```
+   - **Windows:** download `install-claude-agent-acp-plus.cmd` from the [latest release](https://github.com/Shawdown/claude-agent-acp-plus/releases/latest) and double-click it. It checks for Node.js and `gh`, signs you in to GitHub if needed, and installs the newest version every time it runs.
+   - **Any terminal** (PowerShell, cmd, bash, zsh), paste both lines:
 
-2. Install it globally:
-
-   ```sh
-   npm install -g ./agentclientprotocol-claude-agent-acp-*-plus.*.tgz
-   ```
+     ```sh
+     gh release download --repo Shawdown/claude-agent-acp-plus --pattern "*.tgz" --output claude-agent-acp-plus.tgz --clobber
+     npm install -g ./claude-agent-acp-plus.tgz
+     ```
 
    This puts `claude-agent-acp-plus` on your `PATH`. It also provides `claude-agent-acp`, replacing a global install of the upstream package if you have one. Zed's built-in Claude Agent is installed separately by Zed and is not affected.
 
-3. Add the agent to Zed's `settings.json` (`zed: open settings file`):
+2. Add the agent to Zed's `settings.json` (`zed: open settings file`):
 
    ```json
    {
@@ -35,11 +33,11 @@ Requires Node.js 22 or newer and the GitHub CLI (`gh`) signed in to an account t
 
    If Zed reports that the command can't be found (common when Zed is launched from the macOS Dock and doesn't see your shell `PATH`), use the absolute path printed by `which claude-agent-acp-plus` (`where claude-agent-acp-plus` on Windows) as `command`.
 
-4. Open the Agent Panel, start a new thread, and pick **Claude Code Plus** from the new-thread menu.
+3. Open the Agent Panel, start a new thread, and pick **Claude Code Plus** from the new-thread menu.
 
 The adapter uses your existing Claude Code login from `~/.claude`. If you aren't signed in, run `claude` once in a terminal and log in, or use the sign-in prompt Zed shows.
 
-To update, download the newer release and run the `npm install -g` command again. To remove it, run `npm uninstall -g @agentclientprotocol/claude-agent-acp` and delete the `agent_servers` entry.
+To update, run step 1 again; it always installs the latest release. To remove it, run `npm uninstall -g @agentclientprotocol/claude-agent-acp` and delete the `agent_servers` entry.
 
 ## Commands added by this fork
 

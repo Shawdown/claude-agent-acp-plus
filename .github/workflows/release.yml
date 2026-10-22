@@ -66,7 +66,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
         run: |
-          gh release create "$TAG" ./*.tgz \
+          cp scripts/install.cmd install-claude-agent-acp-plus.cmd
+          gh release create "$TAG" ./*.tgz install-claude-agent-acp-plus.cmd \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
             --notes-file .github/release-notes.md
