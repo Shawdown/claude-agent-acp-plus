@@ -2994,6 +2994,7 @@ export class ClaudeAcpAgent {
           [PLUS_META_KEY]: {
             clientUserMessageIds: { version: 1 },
             truncate: { version: 1, method: TRUNCATE_METHOD },
+            newThreadCommands: { version: 1, commands: ["clear", "reset", "new"] },
           },
           // Capability marker for the `authStatus` extension: presence means
           // "this agent pushes its identity" and the object stays empty — it is

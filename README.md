@@ -81,6 +81,10 @@ Remote Control needs a claude.ai subscription login and isn't available when the
 
 The adapter accepts a truncate request (`_claudeCodePlus/truncate`, advertised under `agentCapabilities._meta.claudeCodePlus`) that rewinds the conversation to just before a given user message. Stock Zed doesn't send it, so its **Edit** button stays disabled for this agent. The [zed-claude-code-plus](https://github.com/Shawdown/zed-claude-code-plus) build of Zed does: editing a message, including one from a reopened thread, restores the files Zed checkpointed and resends the edited prompt from that point.
 
+## Starting a new thread with /clear
+
+The adapter lists `clear`, `reset`, and `new` under `newThreadCommands` in `agentCapabilities._meta.claudeCodePlus`. The zed-claude-code-plus build of Zed handles these commands itself: instead of clearing the current conversation, it opens a new, empty thread for the same agent and switches to it. The previous thread stays in history. Stock Zed ignores the capability and sends `/clear` to the agent as before.
+
 ## Releasing a new version
 
 Bump `version` in `package.json` (for example to `0.94.0-plus.2`) and push to `main`. The Release workflow builds, tests, packs, and publishes a GitHub release tagged `v<version>` with the `.tgz` attached. It does nothing when a release for that version already exists, and it can also be run by hand from the Actions tab.
