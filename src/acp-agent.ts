@@ -693,6 +693,26 @@ const TURN_NO_RESULT_MESSAGE =
  *  agreed ACP steering wire protocol; advertised to clients via the top-level
  *  `InitializeResponse._meta.steering.supported`. */
 const STEER_METHOD = "_session/steering";
+const TRUNCATE_METHOD = "_claudeCodePlus/truncate";
+const PLUS_META_KEY = "claudeCodePlus";
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export type TruncateRequest = { sessionId: string; clientUserMessageId: string };
+
+function parseTruncateRequest(params: unknown): TruncateRequest {
+  const record = (params ?? {}) as Partial<TruncateRequest>;
+  if (typeof record.sessionId !== "string" || typeof record.clientUserMessageId !== "string") {
+    throw RequestError.invalidParams(params, "sessionId and clientUserMessageId are required");
+  }
+  return { sessionId: record.sessionId, clientUserMessageId: record.clientUserMessageId };
+}
+
+function clientUserMessageId(params: PromptRequest): string | undefined {
+  const meta = params._meta as Record<string, unknown> | null | undefined;
+  const plus = meta?.[PLUS_META_KEY] as { clientUserMessageId?: unknown } | undefined;
+  const id = plus?.clientUserMessageId;
+  return typeof id === "string" && UUID_PATTERN.test(id) ? id : undefined;
+}
 
 /** Stops one Claude background task without cancelling the parent prompt turn. */
 const ASYNC_TASK_STOP_METHOD = "_session/async_task/stop";
@@ -1133,6 +1153,7 @@ export type Session = {
    *  back yet. Claude Code stamps the echo with the same human origin as a
    *  message typed in another client, so the uuid is what tells the two apart. */
   sentUserUuids?: Set<string>;
+  clientMessageOrder?: string[];
   /** The `/remote-control` command that is running, from its request to its
    *  reply. Prompts wait for it, and a second command is refused meanwhile. */
   remoteControlCommand?: Promise<void>;
@@ -2970,6 +2991,10 @@ export class ClaudeAcpAgent {
           claudeCode: {
             promptQueueing: true,
           },
+          [PLUS_META_KEY]: {
+            clientUserMessageIds: { version: 1 },
+            truncate: { version: 1, method: TRUNCATE_METHOD },
+          },
           // Capability marker for the `authStatus` extension: presence means
           // "this agent pushes its identity" and the object stays empty — it is
           // never a status payload. The state itself travels on
@@ -3789,6 +3814,8 @@ export class ClaudeAcpAgent {
     if (!session) {
       throw new Error("Session not found");
     }
+    const clientId = clientUserMessageId(params);
+    if (clientId) (session.clientMessageOrder ??= []).push(clientId);
     // The one re-read per user prompt, fired here and never awaited: a prompt
     // must not wait on a CLI process, and its result is pushed on change
     // whenever it lands, mid-turn included. It runs BEFORE the guard on
@@ -3928,7 +3955,10 @@ export class ClaudeAcpAgent {
     }
 
     const userMessage = promptToClaude(params);
-    const promptUuid = randomUUID();
+    const promptUuid =
+      clientId && !session.sentUserUuids?.has(clientId)
+        ? (clientId as ReturnType<typeof randomUUID>)
+        : randomUUID();
     userMessage.uuid = promptUuid;
 
     // Local-only commands (e.g. `/clear`) return a result without replaying the
@@ -4558,6 +4588,42 @@ export class ClaudeAcpAgent {
    *  stays Host-owned so the Host can submit it through a standard
    *  `session/prompt`. Without the opt-in, the existing detached `prompt()` and
    *  `startedNewTurn` result are preserved for compatibility. */
+  async truncateSession(params: TruncateRequest): Promise<Record<string, never>> {
+    const session = this.sessions[params.sessionId];
+    if (!session) throw RequestError.resourceNotFound(params.sessionId);
+    if (
+      this.foregroundWork.has(params.sessionId) ||
+      (session.turnQueue ?? []).some((turn) => !turn.settled)
+    ) {
+      throw RequestError.invalidRequest(
+        undefined,
+        "Claude is still working. Stop the current turn before editing a message.",
+      );
+    }
+    if (session.remoteControlCommand) await session.remoteControlCommand.catch(() => {});
+    const order = session.clientMessageOrder ?? [];
+    const position = order.indexOf(params.clientUserMessageId);
+    const candidates = position >= 0 ? order.slice(position) : [params.clientUserMessageId];
+    const prompts = userPromptsFromMessages(
+      await getSessionMessages(this.claudeIdFor(params.sessionId, session), { dir: session.cwd }),
+    );
+    const target = candidates
+      .map((id) => prompts.find((prompt) => prompt.uuid === id))
+      .find((prompt) => prompt !== undefined);
+    if (position >= 0) session.clientMessageOrder = order.slice(0, position);
+    if (!target) return {};
+    if (target.previousUuid) {
+      await this.rewindSessionConversation(params.sessionId, session, target.previousUuid);
+    } else {
+      await this.clearSessionConversation(params.sessionId, session);
+    }
+    const restarted = this.sessions[params.sessionId];
+    if (restarted && restarted !== session) {
+      restarted.clientMessageOrder = session.clientMessageOrder;
+    }
+    return {};
+  }
+
   async steer(params: SteerRequest): Promise<SteerResponse> {
     const sessionId = params.sessionId;
     let session = this.sessions[sessionId];
@@ -13950,6 +14016,11 @@ export function v1AgentApp(
     .onNotification(methods.agent.session.cancel, (ctx) => agent.cancel(ctx.params))
     .onRequest<SteerRequest, SteerResponse>(STEER_METHOD, { parse: parseSteerRequest }, (ctx) =>
       agent.steer(ctx.params),
+    )
+    .onRequest<TruncateRequest, Record<string, never>>(
+      TRUNCATE_METHOD,
+      { parse: parseTruncateRequest },
+      (ctx) => agent.truncateSession(ctx.params),
     )
     .onRequest<AsyncTaskStopRequest, AsyncTaskStopResponse>(
       ASYNC_TASK_STOP_METHOD,
