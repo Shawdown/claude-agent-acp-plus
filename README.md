@@ -39,7 +39,7 @@ Requires Node.js 22 or newer and the GitHub CLI (`gh`) signed in to an account t
 
 The adapter uses your existing Claude Code login from `~/.claude`. If you aren't signed in, run `claude` once in a terminal and log in, or use the sign-in prompt Zed shows.
 
-To update, run step 1 again; it always installs the latest release. To remove it, run `npm uninstall -g @agentclientprotocol/claude-agent-acp` and delete the `agent_servers` entry.
+Updates install automatically (see [Automatic updates](#automatic-updates)); running step 1 again also installs the latest release. To remove it, run `npm uninstall -g @agentclientprotocol/claude-agent-acp` and delete the `agent_servers` entry.
 
 ## Commands added by this fork
 
@@ -84,6 +84,12 @@ The adapter accepts a truncate request (`_claudeCodePlus/truncate`, advertised u
 ## Starting a new thread with /clear
 
 The adapter lists `clear`, `reset`, and `new` under `newThreadCommands` in `agentCapabilities._meta.claudeCodePlus`. The zed-claude-code-plus build of Zed handles these commands itself: instead of clearing the current conversation, it opens a new, empty thread for the same agent and switches to it. The previous thread stays in history. Stock Zed ignores the capability and sends `/clear` to the agent as before.
+
+## Automatic updates
+
+From 0.94.0-plus.9 on, the running adapter checks the latest release with `gh` 30 seconds after it starts and every 6 hours after that. It installs a newer release next to the global install, under `%LOCALAPPDATA%\claude-agent-acp-plus\versions` on Windows (`$XDG_DATA_HOME/claude-agent-acp-plus/versions`, or `~/.local/share/...`, elsewhere), so the files of the running adapter and its native `claude.exe` are never overwritten. The next time Zed starts the agent, usually after a Zed restart, the global `claude-agent-acp-plus` hands off to the newest installed version. The two newest versions are kept and older ones are deleted.
+
+Update errors, such as `gh` missing or not signed in, are only written to the agent's log; the adapter keeps running the version it has. To turn updates off, set `CLAUDE_AGENT_ACP_PLUS_AUTO_UPDATE` to `0` in the agent's `env` in Zed's settings. That also makes the global install run itself instead of a newer installed version.
 
 ## Releasing a new version
 

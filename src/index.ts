@@ -3,6 +3,7 @@
 import { claudeCliPath } from "./acp-agent.js";
 import { applyManagedPolicyEnv } from "./managed-policy.js";
 import { acpProtocolsFromEnv, serveAcp } from "./serve.js";
+import { runNewerInstalledVersion, startSelfUpdates } from "./self-update.js";
 import packageJson from "../package.json" with { type: "json" };
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -10,7 +11,14 @@ import { join } from "node:path";
 // `--cli` is checked first so that `--version`/`-v` (and any other flags) are
 // forwarded to the wrapped native CLI rather than swallowed by our own version
 // handler below. Our version flag only applies when not delegating.
-if (process.argv.includes("--cli")) {
+const delegatedToNewerVersion = await runNewerInstalledVersion(packageJson.version).catch(
+  (error) => {
+    console.error("[self-update] could not start the updated version:", error);
+    return false;
+  },
+);
+
+if (!delegatedToNewerVersion && process.argv.includes("--cli")) {
   const { spawn } = await import("node:child_process");
   const args = process.argv.slice(2).filter((arg) => arg !== "--cli");
   const child = spawn(await claudeCliPath(), args, { stdio: "inherit" });
@@ -40,10 +48,13 @@ if (process.argv.includes("--cli")) {
     console.error(err);
     process.exit(1);
   });
-} else if (process.argv.includes("--version") || process.argv.includes("-v")) {
+} else if (
+  !delegatedToNewerVersion &&
+  (process.argv.includes("--version") || process.argv.includes("-v"))
+) {
   console.log(packageJson.version);
   process.exit(0);
-} else {
+} else if (!delegatedToNewerVersion) {
   // Apply env vars from the managed-policy tier before any SDK call so the
   // SDK subprocess inherits them. Reading the tier is best-effort: a transient
   // failure leaves the agent running with no policy env instead of aborting
@@ -98,6 +109,8 @@ if (process.argv.includes("--cli")) {
   // error). Without this, `process.stdin.resume()` keeps the event loop
   // alive indefinitely, causing orphan process accumulation in oneshot mode.
   acp.closed.then(shutdown);
+
+  startSelfUpdates(packageJson.version);
 
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
