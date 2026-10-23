@@ -85,6 +85,10 @@ The adapter accepts a truncate request (`_claudeCodePlus/truncate`, advertised u
 
 The adapter lists `clear`, `reset`, and `new` under `newThreadCommands` in `agentCapabilities._meta.claudeCodePlus`. The zed-claude-code-plus build of Zed handles these commands itself: instead of clearing the current conversation, it opens a new, empty thread for the same agent and switches to it. The previous thread stays in history. Stock Zed ignores the capability and sends `/clear` to the agent as before.
 
+## Plan usage limits
+
+After each turn the adapter asks Claude Code for the subscription's rate limits (at most once every 30 seconds per session) and sends them in `_meta["claudeCodePlus/planUsage"]` of a `usage_update`: the subscription type and, for each limit, its label (Session limit, Weekly · all models, and the per-model weekly limits), its utilization in percent, and its reset time. The zed-claude-code-plus build of Zed shows them under **Plan usage limits** in the context usage tooltip. Accounts without subscription limits, such as API key users, get no update.
+
 ## Automatic updates
 
 From 0.94.0-plus.9 on, the running adapter checks the latest release with `gh` 30 seconds after it starts and every 6 hours after that. It installs a newer release next to the global install, under `%LOCALAPPDATA%\claude-agent-acp-plus\versions` on Windows (`$XDG_DATA_HOME/claude-agent-acp-plus/versions`, or `~/.local/share/...`, elsewhere), so the files of the running adapter and its native `claude.exe` are never overwritten. The next time Zed starts the agent, usually after a Zed restart, the global `claude-agent-acp-plus` hands off to the newest installed version. The two newest versions are kept and older ones are deleted.

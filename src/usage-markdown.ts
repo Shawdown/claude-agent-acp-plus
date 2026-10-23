@@ -213,3 +213,38 @@ export function formatUsageResponse(usage: SDKControlGetUsageResponse): string {
   }
   return lines.join("\n");
 }
+
+export type PlanUsageLimit = {
+  label: string;
+  utilization: number;
+  resetsAt: string | null;
+};
+
+export type PlanUsage = {
+  subscriptionType: string | null;
+  limits: PlanUsageLimit[];
+};
+
+export function planUsageFromResponse(usage: SDKControlGetUsageResponse): PlanUsage | null {
+  if (!usage.rate_limits_available || !usage.rate_limits) return null;
+  const limits: PlanUsageLimit[] = [];
+  const add = (
+    label: string,
+    window: { utilization: number | null; resets_at: string | null } | null | undefined,
+  ) => {
+    if (!window || window.utilization === null) return;
+    limits.push({ label, utilization: window.utilization, resetsAt: window.resets_at });
+  };
+  add("Session limit", usage.rate_limits.five_hour);
+  add("Weekly · all models", usage.rate_limits.seven_day);
+  const modelWindows = usage.rate_limits.model_scoped ?? [];
+  for (const model of modelWindows) {
+    add(`Weekly · ${model.display_name}`, model);
+  }
+  if (modelWindows.length === 0) {
+    add("Weekly · Opus", usage.rate_limits.seven_day_opus);
+    add("Weekly · Sonnet", usage.rate_limits.seven_day_sonnet);
+  }
+  if (limits.length === 0) return null;
+  return { subscriptionType: usage.subscription_type, limits };
+}

@@ -324,7 +324,13 @@ import {
   TASK_NOTIFICATION_TAG,
   taskNotificationsOf,
 } from "./task-notifications.js";
-import { formatUsageResponse, isUsageCommandText, parseUsageResponse } from "./usage-markdown.js";
+import {
+  formatUsageResponse,
+  isUsageCommandText,
+  parseUsageResponse,
+  planUsageFromResponse,
+  type PlanUsage,
+} from "./usage-markdown.js";
 
 export { DEFAULT_AGENT_ID } from "./session-config-ids.js";
 import { MCP_AVAILABLE_COMMAND, parseMcpCommand, runMcpCommand } from "./mcp-command.js";
@@ -456,6 +462,7 @@ const DEFAULT_CONTEXT_WINDOW = 200000;
  *  pre-empt a slow-but-healthy interrupt. */
 const DEFAULT_FORCE_CANCEL_GRACE_MS = 30_000;
 const STRUCTURED_USAGE_TIMEOUT_MS = 5_000;
+const PLAN_USAGE_MIN_INTERVAL_MS = 30_000;
 /** How long a session teardown waits for the turns that it cancels to end.
  *  The teardown wakes the consumer itself, so they end within a few ticks
  *  unless the consumer is wedged. */
@@ -558,6 +565,25 @@ async function structuredUsageMarkdown(
     return formatUsageResponse(usage);
   } catch (error) {
     logger.error(`Structured /usage failed; preserving Claude Code output: ${error}`);
+    return null;
+  }
+}
+
+async function fetchPlanUsage(query: Query, logger: Logger): Promise<PlanUsage | null> {
+  if (typeof query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET !== "function") {
+    return null;
+  }
+  try {
+    const outcome = await raceTimeoutAndAbort(
+      query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }),
+      STRUCTURED_USAGE_TIMEOUT_MS,
+      new AbortController().signal,
+    );
+    if (outcome.type !== "done") return null;
+    const usage = parseUsageResponse(outcome.value);
+    return usage ? planUsageFromResponse(usage) : null;
+  } catch (error) {
+    logger.error(`Plan usage request failed: ${error}`);
     return null;
   }
 }
@@ -1281,6 +1307,7 @@ export type Session = {
    *  paths (see the seeding call sites and `contextWindowCache`). */
   contextWindowSize: number;
   contextUsedTokens?: number;
+  planUsageFetchedAt?: number;
   /** Whether `contextWindowSize` came from an authoritative source (the
    *  cross-session cache, a `result.modelUsage`, or the background
    *  `getContextUsage`) rather than the text heuristic / default. Guards the
@@ -4125,6 +4152,38 @@ export class ClaudeAcpAgent {
         this.logger.error(`Failed to send available commands after /${command.name}: ${error}`),
       );
     }
+  }
+
+  private publishPlanUsage(
+    session: Session,
+    sessionId: string,
+    update: {
+      sessionUpdate: "usage_update";
+      used: number;
+      size: number;
+      _meta?: Record<string, unknown> | null;
+    },
+  ): void {
+    const now = Date.now();
+    if (
+      session.planUsageFetchedAt !== undefined &&
+      now - session.planUsageFetchedAt < PLAN_USAGE_MIN_INTERVAL_MS
+    ) {
+      return;
+    }
+    session.planUsageFetchedAt = now;
+    fetchPlanUsage(session.query, this.logger)
+      .then(async (planUsage) => {
+        if (!planUsage) return;
+        await this.client.sessionUpdate({
+          sessionId,
+          update: {
+            ...update,
+            _meta: { ...(update._meta ?? {}), "claudeCodePlus/planUsage": planUsage },
+          },
+        });
+      })
+      .catch((error) => this.logger.error(`Failed to send plan usage: ${error}`));
   }
 
   private async rewindSessionConversation(
@@ -7386,6 +7445,17 @@ export class ClaudeAcpAgent {
                     }),
                   }),
                 });
+              }
+              if (lastAssistantTotalUsage !== null) {
+                this.publishPlanUsage(
+                  session,
+                  params.sessionId,
+                  attachUsageModel({
+                    sessionUpdate: "usage_update",
+                    used: lastAssistantTotalUsage,
+                    size: session.contextWindowSize,
+                  }),
+                );
               }
 
               // A model cycle that Claude Code started on its own ends at its
