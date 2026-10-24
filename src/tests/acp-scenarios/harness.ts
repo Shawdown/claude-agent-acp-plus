@@ -664,6 +664,7 @@ export function noteGeneratedId(id: string): void {
  * - `process.execPath` in a `command` key;
  * - the exact prefix `process.argv.slice(1)` of an `args` array;
  * - the version of this adapter in a `version` key;
+ * - the time in a `lastRequestAt` key;
  * - the session id, and the ids in `generated` (the ids that `randomUUID`
  *   generated during the run). Each id gets a name in the order of its first
  *   appearance, so a message that names a wrong id still differs.
@@ -686,6 +687,7 @@ export function normalize(
       // the machine. Any other command stays as it is, so a recording shows it.
       if (key === "command" && node === process.execPath) return "<executable>";
       if (key === "version" && node === PACKAGE_VERSION) return "<version>";
+      if (key === "lastRequestAt") return "<time>";
       const text = node.split(cwd).join("<cwd>").split(home).join("<home>");
       return text.replace(UUID, (id) => {
         if (!ids.has(id)) {

@@ -65,6 +65,7 @@ import {
   FastModeState,
   filterEscalatingDefaultMode,
   forkSession as forkClaudeSession,
+  getSessionInfo,
   getSessionMessages,
   HookCallback,
   listSessions,
@@ -1308,6 +1309,8 @@ export type Session = {
   contextWindowSize: number;
   contextUsedTokens?: number;
   planUsageFetchedAt?: number;
+  promptCacheRequestAt?: number;
+  promptCacheTtlSeconds?: number;
   /** Whether `contextWindowSize` came from an authoritative source (the
    *  cross-session cache, a `result.modelUsage`, or the background
    *  `getContextUsage`) rather than the text heuristic / default. Guards the
@@ -5116,12 +5119,14 @@ export class ClaudeAcpAgent {
     >(
       update: T,
     ): T => {
-      if (!lastAssistantModel) return update;
+      const cacheMeta = promptCacheMeta(session);
+      if (!lastAssistantModel && !cacheMeta) return update;
       return {
         ...update,
         _meta: {
           ...(update._meta ?? {}),
-          "_claude/model": lastAssistantModel,
+          ...(lastAssistantModel && { "_claude/model": lastAssistantModel }),
+          ...cacheMeta,
         },
       };
     };
@@ -7969,6 +7974,7 @@ export class ClaudeAcpAgent {
             ) {
               if (message.event.type === "message_start") {
                 lastAssistantUsage = snapshotFromUsage(message.event.message.usage);
+                recordPromptCacheRequest(session, message.event.message.usage.cache_creation);
                 const model = message.event.message.model;
                 if (model && model !== "<synthetic>") {
                   lastAssistantModel = model;
@@ -10920,8 +10926,32 @@ export class ClaudeAcpAgent {
           used: session.contextUsedTokens ?? 0,
           size: session.contextWindowSize,
         });
+        this.publishResumedPromptCache(session, sessionId).catch((error) =>
+          this.logger.error(`Failed to send prompt cache state: ${error}`),
+        );
       }
     }, 0);
+  }
+
+  private async publishResumedPromptCache(session: Session, sessionId: string): Promise<void> {
+    if (session.promptCacheRequestAt === undefined) {
+      const info = await getSessionInfo(this.claudeIdFor(sessionId, session), {
+        dir: session.cwd,
+      });
+      if (!info || session.promptCacheRequestAt !== undefined) return;
+      session.promptCacheRequestAt = info.lastModified;
+    }
+    const cacheMeta = promptCacheMeta(session);
+    if (!cacheMeta) return;
+    await this.client.sessionUpdate({
+      sessionId,
+      update: {
+        sessionUpdate: "usage_update",
+        used: session.contextUsedTokens ?? 0,
+        size: session.contextWindowSize,
+        _meta: cacheMeta,
+      },
+    });
   }
 
   private async updateConfigOption(
@@ -12685,6 +12715,35 @@ function errorKindData(
  *  them as null/undefined — coerce those too so a malformed upstream event
  *  can't leak NaN into the wire `used` field. Delta events have different
  *  semantics (cumulative + prev fallback) and are handled inline. */
+const DEFAULT_PROMPT_CACHE_TTL_SECONDS = 60 * 60;
+
+function recordPromptCacheRequest(
+  session: Session,
+  cacheCreation:
+    | { ephemeral_1h_input_tokens?: number | null; ephemeral_5m_input_tokens?: number | null }
+    | null
+    | undefined,
+): void {
+  session.promptCacheRequestAt = Date.now();
+  if ((cacheCreation?.ephemeral_1h_input_tokens ?? 0) > 0) {
+    session.promptCacheTtlSeconds = 60 * 60;
+  } else if ((cacheCreation?.ephemeral_5m_input_tokens ?? 0) > 0) {
+    session.promptCacheTtlSeconds = 5 * 60;
+  }
+}
+
+function promptCacheMeta(
+  session: Pick<Session, "promptCacheRequestAt" | "promptCacheTtlSeconds">,
+): Record<string, unknown> | undefined {
+  if (session.promptCacheRequestAt === undefined) return undefined;
+  return {
+    "claudeCodePlus/promptCache": {
+      lastRequestAt: new Date(session.promptCacheRequestAt).toISOString(),
+      ttlSeconds: session.promptCacheTtlSeconds ?? DEFAULT_PROMPT_CACHE_TTL_SECONDS,
+    },
+  };
+}
+
 function snapshotFromUsage(usage: {
   input_tokens?: number | null;
   output_tokens?: number | null;

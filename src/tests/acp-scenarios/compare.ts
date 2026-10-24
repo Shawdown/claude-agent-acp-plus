@@ -43,6 +43,8 @@ export const AIR_ONLY_META_KEYS = new Set([
   "_askUserQuestionCustomAnswer",
 ]);
 
+export const FORK_ONLY_META_KEYS = new Set(["claudeCodePlus/promptCache"]);
+
 /** The `_meta.claudeCode` keys that exist only for AIR. */
 export const AIR_ONLY_CLAUDE_CODE_KEYS = new Set(["title", "subagent", "skill", "skillPath"]);
 
@@ -238,6 +240,21 @@ function withoutSessionCapability(record: Recorded, key: string): Recorded {
   } as Recorded;
 }
 
+function withoutForkOnlyKeys(record: Recorded): Recorded {
+  const update = updateOf(record);
+  const meta = update?._meta as Json | undefined;
+  if (!update || !meta || !Object.keys(meta).some((key) => FORK_ONLY_META_KEYS.has(key))) {
+    return record;
+  }
+  const remaining = Object.fromEntries(
+    Object.entries(meta).filter(([key]) => !FORK_ONLY_META_KEYS.has(key)),
+  );
+  const stripped: Json = { ...update, _meta: remaining };
+  if (Object.keys(remaining).length === 0) delete stripped._meta;
+  const payload = record.payload as Json;
+  return { ...record, payload: { ...payload, update: stripped } } as Recorded;
+}
+
 /**
  * Returns the differences between the baseline and the current traffic that
  * the compatibility rule does not allow. An empty list means compatible.
@@ -249,7 +266,9 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
       const update = updateOf(record);
       return !(update?.sessionUpdate === "session_info_update" && Object.keys(update).length === 1);
     });
-  const current = traffic.map((record) => withoutSessionCapability(record, "systemPrompt"));
+  const current = traffic.map((record) =>
+    withoutSessionCapability(withoutForkOnlyKeys(record), "systemPrompt"),
+  );
   const violations: string[] = [];
   const state = new Map<string, Map<string, string>>();
   const summaryChunks = new Map<string, string>();
