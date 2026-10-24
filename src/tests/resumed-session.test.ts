@@ -3,7 +3,11 @@ import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { readResumedTail, resumedModelFromTranscript } from "../resumed-session.js";
+import {
+  promptCacheTtlSeconds,
+  readResumedTail,
+  resumedModelFromTranscript,
+} from "../resumed-session.js";
 
 function assistant(
   model: unknown,
@@ -48,6 +52,25 @@ describe("resumedModelFromTranscript", () => {
 
   it("returns undefined when the transcript has no real assistant model", () => {
     expect(resumedModelFromTranscript([assistant("<synthetic>")])).toBeUndefined();
+  });
+});
+
+describe("promptCacheTtlSeconds", () => {
+  it("gives 5m when any 5m tokens were written, as the messages then expire first", () => {
+    expect(
+      promptCacheTtlSeconds({ ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: 500 }),
+    ).toBe(300);
+  });
+
+  it("gives 1h when only 1h tokens were written", () => {
+    expect(
+      promptCacheTtlSeconds({ ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 500 }),
+    ).toBe(3600);
+  });
+
+  it("gives undefined when nothing was written", () => {
+    expect(promptCacheTtlSeconds({ ephemeral_5m_input_tokens: 0 })).toBeUndefined();
+    expect(promptCacheTtlSeconds(null)).toBeUndefined();
   });
 });
 
@@ -201,5 +224,44 @@ describe("readResumedTail", () => {
     await transcript("no-mode", [userLine("hello"), record("claude-opus-5")]);
 
     expect(await readResumedTail("no-mode")).toEqual({ model: "claude-opus-5" });
+  });
+
+  const response = (at: string, cacheCreation?: object) => ({
+    ...record("claude-opus-5"),
+    timestamp: at,
+    message: {
+      role: "assistant",
+      model: "claude-opus-5",
+      content: [{ type: "text", text: "ok" }],
+      usage: cacheCreation ? { cache_creation: cacheCreation } : {},
+    },
+  });
+
+  it("reads the time and TTL of the last real response", async () => {
+    await transcript("cache", [
+      response("2026-10-24T10:00:00.000Z", { ephemeral_5m_input_tokens: 5 }),
+      userLine("next"),
+      response("2026-10-24T11:00:00.000Z", { ephemeral_1h_input_tokens: 40 }),
+      { ...record("<synthetic>"), timestamp: "2026-10-24T11:05:00.000Z" },
+      {
+        ...record("claude-haiku-4-5", { isSidechain: true }),
+        timestamp: "2026-10-24T11:06:00.000Z",
+      },
+      { type: "last-prompt", lastPrompt: "next" },
+      { type: "custom-title", customTitle: "title" },
+    ]);
+
+    expect((await readResumedTail("cache")).lastResponse).toEqual({
+      at: Date.parse("2026-10-24T11:00:00.000Z"),
+      ttlSeconds: 3600,
+    });
+  });
+
+  it("reads the last response without its model when the caller has it", async () => {
+    await transcript("cache-without-model", [response("2026-10-24T11:00:00.000Z")]);
+
+    expect(await readResumedTail("cache-without-model", undefined, false)).toEqual({
+      lastResponse: { at: Date.parse("2026-10-24T11:00:00.000Z") },
+    });
   });
 });

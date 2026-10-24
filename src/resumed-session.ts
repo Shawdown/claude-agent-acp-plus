@@ -73,19 +73,46 @@ export type ResumedTail = {
   model?: string;
   /** The last permission mode of the main thread. See {@link TailScan}. */
   permissionMode?: string;
+  /** The last real main-thread response. Claude Code measures the idle time of
+   * a resumed prompt cache from this record's `timestamp`. */
+  lastResponse?: ResumedResponse;
 };
+
+export type ResumedResponse = {
+  /** Epoch milliseconds of the response record. */
+  at: number;
+  /** The prompt cache TTL that response wrote, when its usage reports one. */
+  ttlSeconds?: number;
+};
+
+type CacheCreation = {
+  ephemeral_5m_input_tokens?: number | null;
+  ephemeral_1h_input_tokens?: number | null;
+};
+
+/** The TTL of the prompt cache a response wrote, from its usage breakdown.
+ * Claude Code caches the system prompt for 1h and the messages for 5m when the
+ * two TTLs differ, so any 5m write means the conversation expires after 5m.
+ * This is the order Claude Code itself reads the breakdown in. */
+export function promptCacheTtlSeconds(
+  cacheCreation: CacheCreation | null | undefined,
+): number | undefined {
+  if ((cacheCreation?.ephemeral_5m_input_tokens ?? 0) > 0) return 5 * 60;
+  if ((cacheCreation?.ephemeral_1h_input_tokens ?? 0) > 0) return 60 * 60;
+  return undefined;
+}
 
 /**
  * Read the resume model and the permission mode of a session from the end
  * of its local transcript.
  *
- * A resume needs only these two values, not the messages. The transcript file
- * is read backwards until both are known, so the cost does not grow with the
- * length of the session. A session without a local transcript file falls back
+ * A resume needs only these values and the last response, not the messages.
+ * The transcript file is read backwards until all are known, so the cost does
+ * not grow with the length of the session. A session without a local transcript file falls back
  * to {@link readResumedSession} for the model.
  *
  * A caller that already has the model passes `withModel: false`. The read then
- * looks for the permission mode only and has no fallback.
+ * does not report the model and has no fallback.
  */
 export async function readResumedTail(
   sessionId: string,
@@ -99,7 +126,8 @@ export async function readResumedTail(
       const tail = await lastTailRecords(filePath, withModel);
       timing.phase(
         "read-transcript-tail",
-        ` model=${tail.model ?? "unknown"} permissionMode=${tail.permissionMode ?? "unknown"}`,
+        ` model=${tail.model ?? "unknown"} permissionMode=${tail.permissionMode ?? "unknown"}` +
+          ` lastResponse=${tail.lastResponse ? new Date(tail.lastResponse.at).toISOString() : "unknown"}`,
       );
       return tail;
     }
@@ -131,8 +159,8 @@ export async function findTranscript(sessionId: string): Promise<string | undefi
   return undefined;
 }
 
-/** The model of the last real assistant record and the last permission mode
- * of the main thread in a JSONL transcript. */
+/** The last real assistant record and the last permission mode of the main
+ * thread in a JSONL transcript. */
 async function lastTailRecords(filePath: string, withModel: boolean): Promise<ResumedTail> {
   const handle = await open(filePath, "r");
   const scan = new TailScan(withModel);
@@ -162,7 +190,8 @@ async function lastTailRecords(filePath: string, withModel: boolean): Promise<Re
 type TranscriptRecord = {
   type?: unknown;
   isSidechain?: unknown;
-  message?: { model?: unknown };
+  timestamp?: unknown;
+  message?: { model?: unknown; usage?: { cache_creation?: CacheCreation | null } | null };
   permissionMode?: unknown;
   origin?: { kind?: unknown };
   attachment?: { type?: unknown };
@@ -187,6 +216,7 @@ type TranscriptRecord = {
 class TailScan {
   readonly tail: ResumedTail = {};
   private modeDone = false;
+  private responseDone = false;
   private planExited = false;
 
   constructor(private readonly withModel: boolean) {}
@@ -200,12 +230,22 @@ class TailScan {
       if (parsed === undefined) parsed = parseMainThreadRecord(line);
       return parsed ?? undefined;
     };
-    if (this.withModel && this.tail.model === undefined) {
-      const entry = record('"assistant"');
-      if (entry?.type === "assistant") this.tail.model = concreteModel(entry.message?.model);
-    }
+    if (!this.responseDone) this.visitForResponse(record);
     if (!this.modeDone) this.visitForMode(record);
-    return (!this.withModel || this.tail.model !== undefined) && this.modeDone;
+    return this.responseDone && this.modeDone;
+  }
+
+  private visitForResponse(record: (marker: string) => TranscriptRecord | undefined): void {
+    const entry = record('"assistant"');
+    if (entry?.type !== "assistant") return;
+    const model = concreteModel(entry.message?.model);
+    if (model === undefined) return;
+    this.responseDone = true;
+    if (this.withModel) this.tail.model = model;
+    const at = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
+    if (Number.isNaN(at)) return;
+    const ttlSeconds = promptCacheTtlSeconds(entry.message?.usage?.cache_creation);
+    this.tail.lastResponse = ttlSeconds === undefined ? { at } : { at, ttlSeconds };
   }
 
   private visitForMode(record: (marker: string) => TranscriptRecord | undefined): void {

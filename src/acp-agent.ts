@@ -65,7 +65,6 @@ import {
   FastModeState,
   filterEscalatingDefaultMode,
   forkSession as forkClaudeSession,
-  getSessionInfo,
   getSessionMessages,
   HookCallback,
   listSessions,
@@ -208,7 +207,9 @@ import {
 } from "./subagent-replay.js";
 import {
   readResumedSession,
+  promptCacheTtlSeconds,
   readResumedTail,
+  type ResumedResponse,
   type ResumedSessionSnapshot,
 } from "./resumed-session.js";
 import { SessionTiming } from "./session-timing.js";
@@ -10934,13 +10935,6 @@ export class ClaudeAcpAgent {
   }
 
   private async publishResumedPromptCache(session: Session, sessionId: string): Promise<void> {
-    if (session.promptCacheRequestAt === undefined) {
-      const info = await getSessionInfo(this.claudeIdFor(sessionId, session), {
-        dir: session.cwd,
-      });
-      if (!info || session.promptCacheRequestAt !== undefined) return;
-      session.promptCacheRequestAt = info.lastModified;
-    }
     const cacheMeta = promptCacheMeta(session);
     if (!cacheMeta) return;
     await this.client.sessionUpdate({
@@ -11530,11 +11524,13 @@ export class ClaudeAcpAgent {
     // The same tail read gives the permission mode of the resumed session.
     let resumedModelHint = creationOpts.resumedModelHint;
     let resumedPermissionMode: string | undefined;
+    let resumedResponse: ResumedResponse | undefined;
     if (creationOpts.resume !== undefined) {
       const withModel = !Object.prototype.hasOwnProperty.call(creationOpts, "resumedModelHint");
       const tail = await readResumedTail(creationOpts.resume, this.logger, withModel);
       if (withModel) resumedModelHint = tail.model;
       resumedPermissionMode = tail.permissionMode;
+      resumedResponse = tail.lastResponse;
       timing.phase("resume-transcript");
     }
 
@@ -12159,6 +12155,8 @@ export class ClaudeAcpAgent {
         input: input,
         cancelled: false,
         resumedFromHistory: creationOpts.resume !== undefined,
+        promptCacheRequestAt: resumedResponse?.at,
+        promptCacheTtlSeconds: resumedResponse?.ttlSeconds,
         cwd: params.cwd,
         sessionFingerprint: computeSessionFingerprint(params),
         creationParams: params,
@@ -12707,29 +12705,15 @@ function errorKindData(
   return errorKind ? { errorKind } : undefined;
 }
 
-/** Project a nullable API usage object into our non-null snapshot shape.
- *  Both SDK message_start and assistant message `usage` have `number | null`
- *  cache fields; we coerce absent values to 0 so `totalTokens` never hits
- *  NaN. `input_tokens`/`output_tokens` are typed `number` by the SDK but
- *  synthetic or third-party-backend stream events have been observed emitting
- *  them as null/undefined — coerce those too so a malformed upstream event
- *  can't leak NaN into the wire `used` field. Delta events have different
- *  semantics (cumulative + prev fallback) and are handled inline. */
 const DEFAULT_PROMPT_CACHE_TTL_SECONDS = 60 * 60;
 
 function recordPromptCacheRequest(
   session: Session,
-  cacheCreation:
-    | { ephemeral_1h_input_tokens?: number | null; ephemeral_5m_input_tokens?: number | null }
-    | null
-    | undefined,
+  cacheCreation: Parameters<typeof promptCacheTtlSeconds>[0],
 ): void {
   session.promptCacheRequestAt = Date.now();
-  if ((cacheCreation?.ephemeral_1h_input_tokens ?? 0) > 0) {
-    session.promptCacheTtlSeconds = 60 * 60;
-  } else if ((cacheCreation?.ephemeral_5m_input_tokens ?? 0) > 0) {
-    session.promptCacheTtlSeconds = 5 * 60;
-  }
+  session.promptCacheTtlSeconds =
+    promptCacheTtlSeconds(cacheCreation) ?? session.promptCacheTtlSeconds;
 }
 
 function promptCacheMeta(
@@ -12744,6 +12728,14 @@ function promptCacheMeta(
   };
 }
 
+/** Project a nullable API usage object into our non-null snapshot shape.
+ *  Both SDK message_start and assistant message `usage` have `number | null`
+ *  cache fields; we coerce absent values to 0 so `totalTokens` never hits
+ *  NaN. `input_tokens`/`output_tokens` are typed `number` by the SDK but
+ *  synthetic or third-party-backend stream events have been observed emitting
+ *  them as null/undefined — coerce those too so a malformed upstream event
+ *  can't leak NaN into the wire `used` field. Delta events have different
+ *  semantics (cumulative + prev fallback) and are handled inline. */
 function snapshotFromUsage(usage: {
   input_tokens?: number | null;
   output_tokens?: number | null;
