@@ -462,7 +462,7 @@ const DEFAULT_CONTEXT_WINDOW = 200000;
  *  pre-empt a slow-but-healthy interrupt. */
 const DEFAULT_FORCE_CANCEL_GRACE_MS = 30_000;
 const STRUCTURED_USAGE_TIMEOUT_MS = 5_000;
-const PLAN_USAGE_MIN_INTERVAL_MS = 30_000;
+const PLAN_USAGE_MIN_INTERVAL_MS = 60_000;
 /** How long a session teardown waits for the turns that it cancels to end.
  *  The teardown wakes the consumer itself, so they end within a few ticks
  *  unless the consumer is wedged. */
@@ -8019,6 +8019,15 @@ export class ClaudeAcpAgent {
                     size: session.contextWindowSize,
                   }),
                 });
+                this.publishPlanUsage(
+                  session,
+                  params.sessionId,
+                  attachUsageModel({
+                    sessionUpdate: "usage_update",
+                    used: nextUsage,
+                    size: session.contextWindowSize,
+                  }),
+                );
               }
             }
             // After a cancel, output streams to the client until the client is
@@ -10904,6 +10913,14 @@ export class ClaudeAcpAgent {
     setTimeout(() => {
       if (!this.v2) this.sendAvailableCommandsUpdate(sessionId);
       startMcpAuthentication(this, sessionId, mcpServers);
+      const session = this.sessions[sessionId];
+      if (session) {
+        this.publishPlanUsage(session, sessionId, {
+          sessionUpdate: "usage_update",
+          used: session.contextUsedTokens ?? 0,
+          size: session.contextWindowSize,
+        });
+      }
     }, 0);
   }
 
