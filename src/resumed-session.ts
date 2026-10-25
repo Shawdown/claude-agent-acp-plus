@@ -73,22 +73,9 @@ export type ResumedTail = {
   model?: string;
   /** The last permission mode of the main thread. See {@link TailScan}. */
   permissionMode?: string;
-  /** The prompt cache window of the last main-thread response. See {@link CacheScan}. */
   promptCache?: PromptCacheRecord;
 };
 
-/**
- * The prompt cache window of the last main-thread API response, the way the
- * Claude Code VS Code extension tracks it for its composer indicator.
- *
- * `anchorAt` is when the request of that response was sent: the last
- * main-thread user record (a prompt or a tool result) before the response,
- * or the response itself when no such record came first. The cache is warm
- * until `anchorAt + ttlSeconds`. `ttlSeconds` is undefined when the response
- * read and wrote no cache, and the window is then unknown. `compactedAt` is
- * set when the conversation was compacted after the response, which the
- * cache does not cover.
- */
 export type PromptCacheRecord = {
   messageId?: string;
   anchorAt?: number;
@@ -117,8 +104,6 @@ export function promptCacheTtlSeconds(
   return undefined;
 }
 
-/** Whether a usage reports any tokens. A frame without them says nothing
- * about the cache and leaves the record as it was. */
 export function hasPromptTokens(usage: PromptCacheUsage | null | undefined): boolean {
   return (
     (usage?.input_tokens ?? 0) +
@@ -128,7 +113,6 @@ export function hasPromptTokens(usage: PromptCacheUsage | null | undefined): boo
   );
 }
 
-/** Whether a response read or wrote the prompt cache. */
 export function usedPromptCache(usage: PromptCacheUsage | null | undefined): boolean {
   return (usage?.cache_read_input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0) > 0;
 }
@@ -276,7 +260,6 @@ class TailScan {
     return done;
   }
 
-  /** Copy the cache window into the tail. Also called at the start of the file. */
   finish(): void {
     const promptCache = this.cache.record();
     if (promptCache) this.tail.promptCache = promptCache;
@@ -312,16 +295,6 @@ class TailScan {
   }
 }
 
-/**
- * Finds the prompt cache window of the last response, reading backwards.
- *
- * The VS Code extension replays the transcript forwards: each main-thread
- * user record notes a request time, and each response frame with usage sets
- * the window. A frame of a new message anchors at the request time noted
- * since the previous message, and its TTL falls back to the previous frame's
- * TTL when its usage has no 1h or 5m write. A compaction summary after the
- * last frame marks the window compacted.
- */
 class CacheScan {
   done = false;
   private compactedAt: number | undefined;

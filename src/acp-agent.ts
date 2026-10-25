@@ -1313,7 +1313,6 @@ export type Session = {
   contextWindowSize: number;
   contextUsedTokens?: number;
   planUsageFetchedAt?: number;
-  /** The request time the next main-thread response frame anchors at. */
   promptCacheRequestAt?: number;
   promptCache?: PromptCacheRecord;
   /** Whether `contextWindowSize` came from an authoritative source (the
@@ -4221,8 +4220,6 @@ export class ClaudeAcpAgent {
     await this.publishClearedPromptCache(fresh, sessionId);
   }
 
-  /** A cleared conversation has no prompt cache window, as in the VS Code
-   * extension, so the client hides its indicator until the next response. */
   private async publishClearedPromptCache(session: Session, sessionId: string): Promise<void> {
     session.promptCache = {};
     session.promptCacheRequestAt = undefined;
@@ -12743,15 +12740,10 @@ function errorKindData(
   return errorKind ? { errorKind } : undefined;
 }
 
-/** Note that a main-thread request is being sent: a prompt, or a tool result
- * the CLI sends back to the API. The next response frame anchors here. */
 function notePromptCacheRequest(session: Session, at = Date.now()): void {
   session.promptCacheRequestAt = Math.max(session.promptCacheRequestAt ?? at, at);
 }
 
-/** Record a main-thread response frame, as the VS Code extension does. Frames
- * of the same message keep the anchor of its first frame. See
- * {@link PromptCacheRecord}. */
 export function recordPromptCacheFrame(
   session: Pick<Session, "promptCache" | "promptCacheRequestAt">,
   messageId: string | undefined,
@@ -12782,8 +12774,6 @@ export function recordPromptCacheFrame(
   if (!sameMessage) session.promptCacheRequestAt = undefined;
 }
 
-/** The prompt cache window for the client. Absent until a response is seen,
- * and null while the window is unknown, which hides the client's indicator. */
 export function promptCacheMeta(
   session: Pick<Session, "promptCache">,
 ): Record<string, unknown> | undefined {
