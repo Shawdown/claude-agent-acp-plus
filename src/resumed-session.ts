@@ -73,33 +73,64 @@ export type ResumedTail = {
   model?: string;
   /** The last permission mode of the main thread. See {@link TailScan}. */
   permissionMode?: string;
-  /** The last real main-thread response. Claude Code measures the idle time of
-   * a resumed prompt cache from this record's `timestamp`. */
-  lastResponse?: ResumedResponse;
+  /** The prompt cache window of the last main-thread response. See {@link CacheScan}. */
+  promptCache?: PromptCacheRecord;
 };
 
-export type ResumedResponse = {
-  /** Epoch milliseconds of the response record. */
-  at: number;
-  /** The prompt cache TTL that response wrote, when its usage reports one. */
+/**
+ * The prompt cache window of the last main-thread API response, the way the
+ * Claude Code VS Code extension tracks it for its composer indicator.
+ *
+ * `anchorAt` is when the request of that response was sent: the last
+ * main-thread user record (a prompt or a tool result) before the response,
+ * or the response itself when no such record came first. The cache is warm
+ * until `anchorAt + ttlSeconds`. `ttlSeconds` is undefined when the response
+ * read and wrote no cache, and the window is then unknown. `compactedAt` is
+ * set when the conversation was compacted after the response, which the
+ * cache does not cover.
+ */
+export type PromptCacheRecord = {
+  messageId?: string;
+  anchorAt?: number;
   ttlSeconds?: number;
+  compactedAt?: number;
 };
 
-type CacheCreation = {
-  ephemeral_5m_input_tokens?: number | null;
-  ephemeral_1h_input_tokens?: number | null;
+export type PromptCacheUsage = {
+  input_tokens?: number | null;
+  cache_read_input_tokens?: number | null;
+  cache_creation_input_tokens?: number | null;
+  cache_creation?: {
+    ephemeral_5m_input_tokens?: number | null;
+    ephemeral_1h_input_tokens?: number | null;
+  } | null;
 };
 
 /** The TTL of the prompt cache a response wrote, from its usage breakdown.
- * Claude Code caches the system prompt for 1h and the messages for 5m when the
- * two TTLs differ, so any 5m write means the conversation expires after 5m.
- * This is the order Claude Code itself reads the breakdown in. */
+ * This reads 1h before 5m, as the VS Code extension does. */
 export function promptCacheTtlSeconds(
-  cacheCreation: CacheCreation | null | undefined,
+  usage: PromptCacheUsage | null | undefined,
 ): number | undefined {
-  if ((cacheCreation?.ephemeral_5m_input_tokens ?? 0) > 0) return 5 * 60;
+  const cacheCreation = usage?.cache_creation;
   if ((cacheCreation?.ephemeral_1h_input_tokens ?? 0) > 0) return 60 * 60;
+  if ((cacheCreation?.ephemeral_5m_input_tokens ?? 0) > 0) return 5 * 60;
   return undefined;
+}
+
+/** Whether a usage reports any tokens. A frame without them says nothing
+ * about the cache and leaves the record as it was. */
+export function hasPromptTokens(usage: PromptCacheUsage | null | undefined): boolean {
+  return (
+    (usage?.input_tokens ?? 0) +
+      (usage?.cache_read_input_tokens ?? 0) +
+      (usage?.cache_creation_input_tokens ?? 0) >
+    0
+  );
+}
+
+/** Whether a response read or wrote the prompt cache. */
+export function usedPromptCache(usage: PromptCacheUsage | null | undefined): boolean {
+  return (usage?.cache_read_input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0) > 0;
 }
 
 /**
@@ -127,7 +158,7 @@ export async function readResumedTail(
       timing.phase(
         "read-transcript-tail",
         ` model=${tail.model ?? "unknown"} permissionMode=${tail.permissionMode ?? "unknown"}` +
-          ` lastResponse=${tail.lastResponse ? new Date(tail.lastResponse.at).toISOString() : "unknown"}`,
+          ` promptCacheAnchor=${tail.promptCache?.anchorAt ? new Date(tail.promptCache.anchorAt).toISOString() : "unknown"}`,
       );
       return tail;
     }
@@ -180,7 +211,7 @@ async function lastTailRecords(filePath: string, withModel: boolean): Promise<Re
       pending.unshift(chunk);
       end = start;
     }
-    scan.visit(Buffer.concat(pending));
+    if (!scan.visit(Buffer.concat(pending))) scan.finish();
     return scan.tail;
   } finally {
     await handle.close();
@@ -190,8 +221,9 @@ async function lastTailRecords(filePath: string, withModel: boolean): Promise<Re
 type TranscriptRecord = {
   type?: unknown;
   isSidechain?: unknown;
+  isCompactSummary?: unknown;
   timestamp?: unknown;
-  message?: { model?: unknown; usage?: { cache_creation?: CacheCreation | null } | null };
+  message?: { id?: unknown; model?: unknown; usage?: PromptCacheUsage | null };
   permissionMode?: unknown;
   origin?: { kind?: unknown };
   attachment?: { type?: unknown };
@@ -216,10 +248,13 @@ type TranscriptRecord = {
 class TailScan {
   readonly tail: ResumedTail = {};
   private modeDone = false;
-  private responseDone = false;
+  private modelDone: boolean;
   private planExited = false;
+  private readonly cache = new CacheScan();
 
-  constructor(private readonly withModel: boolean) {}
+  constructor(withModel: boolean) {
+    this.modelDone = !withModel;
+  }
 
   /** Visit the previous line. Return true when the scan has all it needs. */
   visit(line: Buffer): boolean {
@@ -230,22 +265,30 @@ class TailScan {
       if (parsed === undefined) parsed = parseMainThreadRecord(line);
       return parsed ?? undefined;
     };
-    if (!this.responseDone) this.visitForResponse(record);
+    if (!this.modelDone) this.visitForModel(record);
     if (!this.modeDone) this.visitForMode(record);
-    return this.responseDone && this.modeDone;
+    if (!this.cache.done) {
+      const entry = record('"user"') ?? record('"assistant"');
+      if (entry) this.cache.visit(entry);
+    }
+    const done = this.modelDone && this.modeDone && this.cache.done;
+    if (done) this.finish();
+    return done;
   }
 
-  private visitForResponse(record: (marker: string) => TranscriptRecord | undefined): void {
+  /** Copy the cache window into the tail. Also called at the start of the file. */
+  finish(): void {
+    const promptCache = this.cache.record();
+    if (promptCache) this.tail.promptCache = promptCache;
+  }
+
+  private visitForModel(record: (marker: string) => TranscriptRecord | undefined): void {
     const entry = record('"assistant"');
     if (entry?.type !== "assistant") return;
     const model = concreteModel(entry.message?.model);
     if (model === undefined) return;
-    this.responseDone = true;
-    if (this.withModel) this.tail.model = model;
-    const at = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
-    if (Number.isNaN(at)) return;
-    const ttlSeconds = promptCacheTtlSeconds(entry.message?.usage?.cache_creation);
-    this.tail.lastResponse = ttlSeconds === undefined ? { at } : { at, ttlSeconds };
+    this.modelDone = true;
+    this.tail.model = model;
   }
 
   private visitForMode(record: (marker: string) => TranscriptRecord | undefined): void {
@@ -266,6 +309,80 @@ class TailScan {
     }
     const human = record('"human"');
     if (human?.type === "user" && human.origin?.kind === "human") this.modeDone = true;
+  }
+}
+
+/**
+ * Finds the prompt cache window of the last response, reading backwards.
+ *
+ * The VS Code extension replays the transcript forwards: each main-thread
+ * user record notes a request time, and each response frame with usage sets
+ * the window. A frame of a new message anchors at the request time noted
+ * since the previous message, and its TTL falls back to the previous frame's
+ * TTL when its usage has no 1h or 5m write. A compaction summary after the
+ * last frame marks the window compacted.
+ */
+class CacheScan {
+  done = false;
+  private compactedAt: number | undefined;
+  private messageId: string | undefined;
+  private lastFrameSeen = false;
+  private firstFrameAt: number | undefined;
+  private requestAt: number | undefined;
+  private anchorDone = false;
+  private ttlDone = false;
+  private ttlSeconds: number | undefined;
+
+  visit(entry: TranscriptRecord): void {
+    const at = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
+    if (entry.type === "user") {
+      if (!this.lastFrameSeen) {
+        if (entry.isCompactSummary === true && !Number.isNaN(at)) this.compactedAt ??= at;
+      } else if (!this.anchorDone && !Number.isNaN(at)) {
+        this.requestAt ??= at;
+      }
+      return;
+    }
+    if (entry.type !== "assistant") return;
+    const usage = entry.message?.usage;
+    if (concreteModel(entry.message?.model) === undefined || !hasPromptTokens(usage)) return;
+    const messageId = typeof entry.message?.id === "string" ? entry.message.id : undefined;
+    if (!this.lastFrameSeen) {
+      this.lastFrameSeen = true;
+      this.messageId = messageId;
+    } else if (!this.anchorDone && (messageId === undefined || messageId !== this.messageId)) {
+      this.anchorDone = true;
+    }
+    if (!this.anchorDone) {
+      if (!Number.isNaN(at)) this.firstFrameAt = at;
+      this.requestAt = undefined;
+    }
+    if (!this.ttlDone) {
+      if (!usedPromptCache(usage)) {
+        this.ttlDone = true;
+      } else {
+        this.ttlSeconds = promptCacheTtlSeconds(usage);
+        this.ttlDone = this.ttlSeconds !== undefined;
+      }
+    }
+    this.done = this.anchorDone && this.ttlDone;
+  }
+
+  record(): PromptCacheRecord | undefined {
+    if (!this.lastFrameSeen) {
+      return this.compactedAt === undefined ? undefined : { compactedAt: this.compactedAt };
+    }
+    const anchorAt =
+      this.requestAt !== undefined &&
+      (this.firstFrameAt === undefined || this.requestAt <= this.firstFrameAt)
+        ? this.requestAt
+        : this.firstFrameAt;
+    return {
+      ...(this.messageId !== undefined && { messageId: this.messageId }),
+      ...(anchorAt !== undefined && { anchorAt }),
+      ...(this.ttlSeconds !== undefined && { ttlSeconds: this.ttlSeconds }),
+      ...(this.compactedAt !== undefined && { compactedAt: this.compactedAt }),
+    };
   }
 }
 

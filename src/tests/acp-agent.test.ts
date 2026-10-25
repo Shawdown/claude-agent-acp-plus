@@ -49,6 +49,8 @@ import {
   createFastModeConfigOption,
   discoverCustomAgents,
   runPromptWithCancellation,
+  recordPromptCacheFrame,
+  promptCacheMeta,
   type AcpClient,
   type SDKMessageFilter,
   type SteerRequest,
@@ -28099,5 +28101,70 @@ describe("permission_denied", () => {
     );
 
     expect(denials(updates)).toHaveLength(1);
+  });
+});
+
+describe("prompt cache window", () => {
+  const write1h = {
+    input_tokens: 5,
+    cache_creation_input_tokens: 40,
+    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 40 },
+  };
+  const read = { input_tokens: 5, cache_read_input_tokens: 1000 };
+  const meta = (session: Parameters<typeof promptCacheMeta>[0]) =>
+    promptCacheMeta(session)?.["claudeCodePlus/promptCache"];
+
+  it("anchors at the request and keeps the anchor for later frames of the message", () => {
+    const session: Parameters<typeof recordPromptCacheFrame>[0] = { promptCacheRequestAt: 1000 };
+    recordPromptCacheFrame(session, "first", "claude-opus-5", write1h, 4000);
+    recordPromptCacheFrame(session, "first", "claude-opus-5", write1h, 9000);
+
+    expect(meta(session)).toEqual({
+      lastRequestAt: new Date(1000).toISOString(),
+      ttlSeconds: 3600,
+    });
+    expect(session.promptCacheRequestAt).toBeUndefined();
+  });
+
+  it("anchors at the frame when no request was noted, and chains the TTL", () => {
+    const session: Parameters<typeof recordPromptCacheFrame>[0] = {};
+    recordPromptCacheFrame(session, "first", "claude-opus-5", write1h, 4000);
+    recordPromptCacheFrame(session, "second", "claude-opus-5", read, 7000);
+
+    expect(meta(session)).toEqual({
+      lastRequestAt: new Date(7000).toISOString(),
+      ttlSeconds: 3600,
+    });
+  });
+
+  it("is unknown when the response used no cache", () => {
+    const session: Parameters<typeof recordPromptCacheFrame>[0] = {};
+    recordPromptCacheFrame(session, "first", "claude-opus-5", write1h, 4000);
+    recordPromptCacheFrame(session, "second", "claude-opus-5", { input_tokens: 5 }, 7000);
+
+    expect(promptCacheMeta(session)).toEqual({ "claudeCodePlus/promptCache": null });
+  });
+
+  it("ignores synthetic and empty frames", () => {
+    const session: Parameters<typeof recordPromptCacheFrame>[0] = {};
+    recordPromptCacheFrame(session, "first", "<synthetic>", write1h, 4000);
+    recordPromptCacheFrame(session, "second", "claude-opus-5", { input_tokens: 0 }, 5000);
+
+    expect(promptCacheMeta(session)).toBeUndefined();
+  });
+
+  it("reports a compaction until the next response", () => {
+    const session: Parameters<typeof recordPromptCacheFrame>[0] = {};
+    recordPromptCacheFrame(session, "first", "claude-opus-5", write1h, 4000);
+    session.promptCache = { ...session.promptCache, compactedAt: 5000 };
+
+    expect(meta(session)).toEqual({ compactedAt: new Date(5000).toISOString() });
+
+    recordPromptCacheFrame(session, "second", "claude-opus-5", read, 7000);
+
+    expect(meta(session)).toEqual({
+      lastRequestAt: new Date(7000).toISOString(),
+      ttlSeconds: 3600,
+    });
   });
 });

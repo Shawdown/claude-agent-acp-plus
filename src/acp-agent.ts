@@ -207,9 +207,12 @@ import {
 } from "./subagent-replay.js";
 import {
   readResumedSession,
+  hasPromptTokens,
   promptCacheTtlSeconds,
   readResumedTail,
-  type ResumedResponse,
+  usedPromptCache,
+  type PromptCacheRecord,
+  type PromptCacheUsage,
   type ResumedSessionSnapshot,
 } from "./resumed-session.js";
 import { SessionTiming } from "./session-timing.js";
@@ -1310,8 +1313,9 @@ export type Session = {
   contextWindowSize: number;
   contextUsedTokens?: number;
   planUsageFetchedAt?: number;
+  /** The request time the next main-thread response frame anchors at. */
   promptCacheRequestAt?: number;
-  promptCacheTtlSeconds?: number;
+  promptCache?: PromptCacheRecord;
   /** Whether `contextWindowSize` came from an authoritative source (the
    *  cross-session cache, a `result.modelUsage`, or the background
    *  `getContextUsage`) rather than the text heuristic / default. Guards the
@@ -3999,6 +4003,10 @@ export class ClaudeAcpAgent {
     const isLocalOnlyCommand =
       firstText.startsWith("/") && LOCAL_ONLY_COMMANDS.has(firstText.split(" ", 1)[0]);
 
+    if (firstText.split(" ", 1)[0].trim() === "/clear") {
+      await this.publishClearedPromptCache(session, params.sessionId);
+    }
+
     const fileChangeReport = session.fileChangeReporter?.request(params._meta);
 
     const localCommand = this.localCommandMarkdown(params);
@@ -4068,6 +4076,7 @@ export class ClaudeAcpAgent {
     session.turnQueue ??= [];
     session.turnQueue.push(turn);
     (session.sentUserUuids ??= new Set()).add(promptUuid);
+    notePromptCacheRequest(session);
     session.input.push(userMessage);
     this.ensureConsumer(session, params.sessionId);
     // The prompt is queued, so its turn goes ahead even if the client misses
@@ -4209,6 +4218,23 @@ export class ClaudeAcpAgent {
     if (!fresh) return;
     fresh.contextUsedTokens = 0;
     this.rememberClaudeSession(sessionId, fresh);
+    await this.publishClearedPromptCache(fresh, sessionId);
+  }
+
+  /** A cleared conversation has no prompt cache window, as in the VS Code
+   * extension, so the client hides its indicator until the next response. */
+  private async publishClearedPromptCache(session: Session, sessionId: string): Promise<void> {
+    session.promptCache = {};
+    session.promptCacheRequestAt = undefined;
+    await this.client.sessionUpdate({
+      sessionId,
+      update: {
+        sessionUpdate: "usage_update",
+        used: 0,
+        size: session.contextWindowSize,
+        _meta: promptCacheMeta(session),
+      },
+    });
   }
 
   private claudeIdFor(sessionId: string, session = this.sessions[sessionId]): string {
@@ -4759,6 +4785,7 @@ export class ClaudeAcpAgent {
       this.startForeground(sessionId, turnInFlight);
     }
     (session.sentUserUuids ??= new Set()).add(steeredUuid);
+    notePromptCacheRequest(session);
     session.input.push(userMessage);
     const firstText = params.prompt[0]?.type === "text" ? params.prompt[0].text : "";
     await this.publishGoalFromPrompt(sessionId, firstText, steeredUuid);
@@ -6463,6 +6490,7 @@ export class ClaudeAcpAgent {
                 lastAssistantUsage = null;
                 lastAssistantTotalUsage = usedTokens;
                 session.contextUsedTokens = usedTokens;
+                session.promptCache = { ...session.promptCache, compactedAt: Date.now() };
                 await sendUpdate({
                   sessionId: params.sessionId,
                   update: attachUsageModel({
@@ -7973,9 +8001,17 @@ export class ClaudeAcpAgent {
               message.parent_tool_use_id === null &&
               (message.event.type === "message_start" || message.event.type === "message_delta")
             ) {
+              let promptCacheChanged = false;
               if (message.event.type === "message_start") {
                 lastAssistantUsage = snapshotFromUsage(message.event.message.usage);
-                recordPromptCacheRequest(session, message.event.message.usage.cache_creation);
+                const promptCacheBefore = JSON.stringify(promptCacheMeta(session));
+                recordPromptCacheFrame(
+                  session,
+                  message.event.message.id || undefined,
+                  message.event.message.model,
+                  message.event.message.usage,
+                );
+                promptCacheChanged = JSON.stringify(promptCacheMeta(session)) !== promptCacheBefore;
                 const model = message.event.message.model;
                 if (model && model !== "<synthetic>") {
                   lastAssistantModel = model;
@@ -8015,7 +8051,7 @@ export class ClaudeAcpAgent {
               }
 
               const nextUsage = totalTokens(lastAssistantUsage);
-              if (nextUsage !== lastAssistantTotalUsage) {
+              if (nextUsage !== lastAssistantTotalUsage || promptCacheChanged) {
                 lastAssistantTotalUsage = nextUsage;
                 session.contextUsedTokens = nextUsage;
                 await sendUpdate({
@@ -8147,6 +8183,9 @@ export class ClaudeAcpAgent {
           }
           case "user":
           case "assistant": {
+            if (message.type === "user" && message.parent_tool_use_id === null) {
+              notePromptCacheRequest(session);
+            }
             if (message.type === "assistant") {
               recordDispatchedToolUses(session, message.message.content);
               // A tool use that did not stream is reached here first.
@@ -11524,13 +11563,13 @@ export class ClaudeAcpAgent {
     // The same tail read gives the permission mode of the resumed session.
     let resumedModelHint = creationOpts.resumedModelHint;
     let resumedPermissionMode: string | undefined;
-    let resumedResponse: ResumedResponse | undefined;
+    let resumedPromptCache: PromptCacheRecord | undefined;
     if (creationOpts.resume !== undefined) {
       const withModel = !Object.prototype.hasOwnProperty.call(creationOpts, "resumedModelHint");
       const tail = await readResumedTail(creationOpts.resume, this.logger, withModel);
       if (withModel) resumedModelHint = tail.model;
       resumedPermissionMode = tail.permissionMode;
-      resumedResponse = tail.lastResponse;
+      resumedPromptCache = tail.promptCache;
       timing.phase("resume-transcript");
     }
 
@@ -12155,8 +12194,7 @@ export class ClaudeAcpAgent {
         input: input,
         cancelled: false,
         resumedFromHistory: creationOpts.resume !== undefined,
-        promptCacheRequestAt: resumedResponse?.at,
-        promptCacheTtlSeconds: resumedResponse?.ttlSeconds,
+        promptCache: resumedPromptCache,
         cwd: params.cwd,
         sessionFingerprint: computeSessionFingerprint(params),
         creationParams: params,
@@ -12705,27 +12743,62 @@ function errorKindData(
   return errorKind ? { errorKind } : undefined;
 }
 
-const DEFAULT_PROMPT_CACHE_TTL_SECONDS = 60 * 60;
-
-function recordPromptCacheRequest(
-  session: Session,
-  cacheCreation: Parameters<typeof promptCacheTtlSeconds>[0],
-): void {
-  session.promptCacheRequestAt = Date.now();
-  session.promptCacheTtlSeconds =
-    promptCacheTtlSeconds(cacheCreation) ?? session.promptCacheTtlSeconds;
+/** Note that a main-thread request is being sent: a prompt, or a tool result
+ * the CLI sends back to the API. The next response frame anchors here. */
+function notePromptCacheRequest(session: Session, at = Date.now()): void {
+  session.promptCacheRequestAt = Math.max(session.promptCacheRequestAt ?? at, at);
 }
 
-function promptCacheMeta(
-  session: Pick<Session, "promptCacheRequestAt" | "promptCacheTtlSeconds">,
-): Record<string, unknown> | undefined {
-  if (session.promptCacheRequestAt === undefined) return undefined;
-  return {
-    "claudeCodePlus/promptCache": {
-      lastRequestAt: new Date(session.promptCacheRequestAt).toISOString(),
-      ttlSeconds: session.promptCacheTtlSeconds ?? DEFAULT_PROMPT_CACHE_TTL_SECONDS,
-    },
+/** Record a main-thread response frame, as the VS Code extension does. Frames
+ * of the same message keep the anchor of its first frame. See
+ * {@link PromptCacheRecord}. */
+export function recordPromptCacheFrame(
+  session: Pick<Session, "promptCache" | "promptCacheRequestAt">,
+  messageId: string | undefined,
+  model: string | undefined,
+  usage: PromptCacheUsage | null | undefined,
+  at = Date.now(),
+): void {
+  if (model === "<synthetic>" || !hasPromptTokens(usage)) return;
+  const previous = session.promptCache;
+  const sameMessage = messageId !== undefined && previous?.messageId === messageId;
+  const requestAt = session.promptCacheRequestAt;
+  const anchorAt =
+    sameMessage && previous?.anchorAt !== undefined
+      ? previous.anchorAt
+      : requestAt !== undefined && requestAt <= at
+        ? requestAt
+        : at;
+  const ttlSeconds = usedPromptCache(usage)
+    ? (promptCacheTtlSeconds(usage) ?? previous?.ttlSeconds)
+    : undefined;
+  session.promptCache = {
+    messageId,
+    anchorAt,
+    ttlSeconds,
+    ...(sameMessage &&
+      previous?.compactedAt !== undefined && { compactedAt: previous.compactedAt }),
   };
+  if (!sameMessage) session.promptCacheRequestAt = undefined;
+}
+
+/** The prompt cache window for the client. Absent until a response is seen,
+ * and null while the window is unknown, which hides the client's indicator. */
+export function promptCacheMeta(
+  session: Pick<Session, "promptCache">,
+): Record<string, unknown> | undefined {
+  const record = session.promptCache;
+  if (record === undefined) return undefined;
+  let value: Record<string, unknown> | null = null;
+  if (record.compactedAt !== undefined) {
+    value = { compactedAt: new Date(record.compactedAt).toISOString() };
+  } else if (record.anchorAt !== undefined && record.ttlSeconds !== undefined) {
+    value = {
+      lastRequestAt: new Date(record.anchorAt).toISOString(),
+      ttlSeconds: record.ttlSeconds,
+    };
+  }
+  return { "claudeCodePlus/promptCache": value };
 }
 
 /** Project a nullable API usage object into our non-null snapshot shape.

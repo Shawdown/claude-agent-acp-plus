@@ -56,20 +56,27 @@ describe("resumedModelFromTranscript", () => {
 });
 
 describe("promptCacheTtlSeconds", () => {
-  it("gives 5m when any 5m tokens were written, as the messages then expire first", () => {
+  it("gives 1h when any 1h tokens were written, as the VS Code extension does", () => {
     expect(
-      promptCacheTtlSeconds({ ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: 500 }),
-    ).toBe(300);
-  });
-
-  it("gives 1h when only 1h tokens were written", () => {
-    expect(
-      promptCacheTtlSeconds({ ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 500 }),
+      promptCacheTtlSeconds({
+        cache_creation: { ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: 500 },
+      }),
     ).toBe(3600);
   });
 
+  it("gives 5m when only 5m tokens were written", () => {
+    expect(
+      promptCacheTtlSeconds({
+        cache_creation: { ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: 0 },
+      }),
+    ).toBe(300);
+  });
+
   it("gives undefined when nothing was written", () => {
-    expect(promptCacheTtlSeconds({ ephemeral_5m_input_tokens: 0 })).toBeUndefined();
+    expect(
+      promptCacheTtlSeconds({ cache_creation: { ephemeral_5m_input_tokens: 0 } }),
+    ).toBeUndefined();
+    expect(promptCacheTtlSeconds({ cache_read_input_tokens: 100 })).toBeUndefined();
     expect(promptCacheTtlSeconds(null)).toBeUndefined();
   });
 });
@@ -226,42 +233,131 @@ describe("readResumedTail", () => {
     expect(await readResumedTail("no-mode")).toEqual({ model: "claude-opus-5" });
   });
 
-  const response = (at: string, cacheCreation?: object) => ({
-    ...record("claude-opus-5"),
-    timestamp: at,
+  const at = (time: string) => `2026-10-24T${time}.000Z`;
+  const response = (time: string, usage: object, id = "message") => ({
+    type: "assistant",
+    uuid: crypto.randomUUID(),
+    timestamp: at(time),
     message: {
+      id,
       role: "assistant",
       model: "claude-opus-5",
       content: [{ type: "text", text: "ok" }],
-      usage: cacheCreation ? { cache_creation: cacheCreation } : {},
+      usage,
     },
   });
+  const request = (time: string, extra: object = {}) => ({
+    ...userLine("next"),
+    timestamp: at(time),
+    ...extra,
+  });
+  const read1h = { input_tokens: 5, cache_read_input_tokens: 1000 };
+  const write1h = {
+    input_tokens: 5,
+    cache_creation_input_tokens: 40,
+    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 40 },
+  };
+  const write5m = {
+    input_tokens: 5,
+    cache_creation_input_tokens: 40,
+    cache_creation: { ephemeral_5m_input_tokens: 40, ephemeral_1h_input_tokens: 0 },
+  };
 
-  it("reads the time and TTL of the last real response", async () => {
+  it("anchors the cache window at the request before the last response", async () => {
     await transcript("cache", [
-      response("2026-10-24T10:00:00.000Z", { ephemeral_5m_input_tokens: 5 }),
-      userLine("next"),
-      response("2026-10-24T11:00:00.000Z", { ephemeral_1h_input_tokens: 40 }),
-      { ...record("<synthetic>"), timestamp: "2026-10-24T11:05:00.000Z" },
-      {
-        ...record("claude-haiku-4-5", { isSidechain: true }),
-        timestamp: "2026-10-24T11:06:00.000Z",
-      },
+      request("09:59:00"),
+      response("10:00:00", write5m, "first"),
+      request("10:59:00"),
+      request("10:59:30", { message: { role: "user", content: [{ type: "tool_result" }] } }),
+      response("11:00:00", write1h, "second"),
+      response("11:00:05", write1h, "second"),
+      { ...record("<synthetic>"), timestamp: at("11:05:00") },
+      { ...record("claude-haiku-4-5", { isSidechain: true }), timestamp: at("11:06:00") },
       { type: "last-prompt", lastPrompt: "next" },
       { type: "custom-title", customTitle: "title" },
     ]);
 
-    expect((await readResumedTail("cache")).lastResponse).toEqual({
-      at: Date.parse("2026-10-24T11:00:00.000Z"),
+    expect((await readResumedTail("cache")).promptCache).toEqual({
+      messageId: "second",
+      anchorAt: Date.parse(at("10:59:30")),
       ttlSeconds: 3600,
     });
   });
 
-  it("reads the last response without its model when the caller has it", async () => {
-    await transcript("cache-without-model", [response("2026-10-24T11:00:00.000Z")]);
+  it("anchors at the response when no request precedes it", async () => {
+    await transcript("cache-no-request", [response("11:00:00", write1h)]);
+
+    expect((await readResumedTail("cache-no-request")).promptCache?.anchorAt).toBe(
+      Date.parse(at("11:00:00")),
+    );
+  });
+
+  it("takes the TTL of an earlier response when the last one only read the cache", async () => {
+    await transcript("cache-chain", [
+      response("10:00:00", write5m, "first"),
+      request("10:01:00"),
+      response("10:02:00", read1h, "second"),
+    ]);
+
+    expect((await readResumedTail("cache-chain")).promptCache).toEqual({
+      messageId: "second",
+      anchorAt: Date.parse(at("10:01:00")),
+      ttlSeconds: 300,
+    });
+  });
+
+  it("gives no TTL when the last response did not use the cache", async () => {
+    await transcript("cache-unused", [
+      response("10:00:00", write1h, "first"),
+      request("10:01:00"),
+      response("10:02:00", { input_tokens: 5 }, "second"),
+    ]);
+
+    expect((await readResumedTail("cache-unused")).promptCache).toEqual({
+      messageId: "second",
+      anchorAt: Date.parse(at("10:01:00")),
+    });
+  });
+
+  it("marks the cache as compacted when a summary follows the last response", async () => {
+    await transcript("cache-compacted", [
+      request("10:00:00"),
+      response("10:01:00", write1h),
+      { type: "system", subtype: "compact_boundary", timestamp: at("10:05:00") },
+      request("10:05:01", { isCompactSummary: true }),
+    ]);
+
+    expect((await readResumedTail("cache-compacted")).promptCache).toEqual({
+      messageId: "message",
+      anchorAt: Date.parse(at("10:00:00")),
+      ttlSeconds: 3600,
+      compactedAt: Date.parse(at("10:05:01")),
+    });
+  });
+
+  it("ignores a compaction that a later response superseded", async () => {
+    await transcript("cache-after-compaction", [
+      request("10:05:01", { isCompactSummary: true }),
+      request("10:06:00"),
+      response("10:07:00", write1h),
+    ]);
+
+    expect((await readResumedTail("cache-after-compaction")).promptCache).toEqual({
+      messageId: "message",
+      anchorAt: Date.parse(at("10:06:00")),
+      ttlSeconds: 3600,
+    });
+  });
+
+  it("reads the cache window without the model when the caller has it", async () => {
+    await transcript("cache-without-model", [request("10:59:00"), response("11:00:00", write1h)]);
 
     expect(await readResumedTail("cache-without-model", undefined, false)).toEqual({
-      lastResponse: { at: Date.parse("2026-10-24T11:00:00.000Z") },
+      promptCache: {
+        messageId: "message",
+        anchorAt: Date.parse(at("10:59:00")),
+        ttlSeconds: 3600,
+      },
     });
   });
 });
