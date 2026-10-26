@@ -28168,3 +28168,186 @@ describe("prompt cache window", () => {
     });
   });
 });
+
+describe("run in background", () => {
+  function setup(makeGenerator: (input: Pushable<any>) => AsyncGenerator<any>) {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (notification: SessionNotification) => {
+          updates.push(notification);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    injectGeneratorSession(agent, makeGenerator);
+    const foreground = () =>
+      updates.flatMap(({ update }) =>
+        update.sessionUpdate === "tool_call_update" &&
+        update._meta?.["claudeCodePlus/runInBackground"] !== undefined
+          ? [`${update.toolCallId} ${update._meta["claudeCodePlus/runInBackground"]}`]
+          : [],
+      );
+    return { agent, foreground };
+  }
+
+  function toolUse(toolUseId: string, name: string) {
+    return {
+      type: "assistant",
+      uuid: randomUUID(),
+      session_id: "test-session",
+      parent_tool_use_id: null,
+      message: {
+        id: `msg-${toolUseId}`,
+        model: "claude-sonnet-4-5",
+        role: "assistant",
+        type: "message",
+        stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: toolUseId, name, input: { command: "sleep 60" } }],
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    };
+  }
+
+  function taskStarted(taskId: string, toolUseId: string, fields: Record<string, unknown> = {}) {
+    return {
+      type: "system",
+      subtype: "task_started",
+      task_id: taskId,
+      tool_use_id: toolUseId,
+      task_type: "local_bash",
+      is_backgrounded: false,
+      description: "sleep 60",
+      uuid: randomUUID(),
+      session_id: "test-session",
+      ...fields,
+    };
+  }
+
+  function taskUpdated(taskId: string, patch: Record<string, unknown>) {
+    return {
+      type: "system",
+      subtype: "task_updated",
+      task_id: taskId,
+      patch,
+      uuid: randomUUID(),
+      session_id: "test-session",
+    };
+  }
+
+  function result() {
+    return {
+      type: "result",
+      subtype: "success",
+      stop_reason: null,
+      is_error: false,
+      result: "",
+      errors: [],
+      duration_ms: 0,
+      duration_api_ms: 0,
+      num_turns: 1,
+      total_cost_usd: 0,
+      usage: {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      },
+      modelUsage: {},
+      permission_denials: [],
+      uuid: randomUUID(),
+      session_id: "test-session",
+    };
+  }
+
+  it("marks a foreground command until it moves to the background", async () => {
+    const { agent, foreground } = setup(async function* (input) {
+      const { value: prompt } = await input[Symbol.asyncIterator]().next();
+      yield userEcho(prompt);
+      yield toolUse("toolu_bash", "Bash");
+      yield taskStarted("task-1", "toolu_bash");
+      yield taskUpdated("task-1", { is_backgrounded: true });
+      yield result();
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+    expect(foreground()).toEqual(["toolu_bash true", "toolu_bash false"]);
+  });
+
+  it("marks nothing for a command started in the background or an ambient task", async () => {
+    const { agent, foreground } = setup(async function* (input) {
+      const { value: prompt } = await input[Symbol.asyncIterator]().next();
+      yield userEcho(prompt);
+      yield toolUse("toolu_bash", "Bash");
+      yield taskStarted("task-1", "toolu_bash", { is_backgrounded: true });
+      yield toolUse("toolu_monitor", "Bash");
+      yield taskStarted("task-2", "toolu_monitor", { skip_transcript: true });
+      yield toolUse("toolu_workflow", "Workflow");
+      yield taskStarted("task-3", "toolu_workflow", { task_type: "local_workflow" });
+      yield result();
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+    expect(foreground()).toEqual([]);
+  });
+
+  it("clears the mark when the task ends", async () => {
+    const { agent, foreground } = setup(async function* (input) {
+      const { value: prompt } = await input[Symbol.asyncIterator]().next();
+      yield userEcho(prompt);
+      yield toolUse("toolu_agent", "Agent");
+      yield taskStarted("task-1", "toolu_agent", { task_type: "local_agent" });
+      yield taskUpdated("task-1", { status: "completed" });
+      yield result();
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+    expect(foreground()).toEqual(["toolu_agent true", "toolu_agent false"]);
+  });
+
+  async function outcome(backgroundTasks: (toolUseId?: string) => Promise<boolean>) {
+    const { agent } = setup(async function* () {});
+    agent.sessions["test-session"]!.query.backgroundTasks = vi.fn(backgroundTasks);
+    return (await agent.runInBackground({ sessionId: "test-session", toolCallIds: ["toolu_bash"] }))
+      .outcome;
+  }
+
+  it("reports the outcome of moving a call to the background", async () => {
+    await expect(outcome(async () => true)).resolves.toBe("moved");
+    await expect(outcome(async () => false)).resolves.toBe("not_found");
+    await expect(
+      outcome(async () => {
+        throw new Error("Background tasks are disabled in this session.");
+      }),
+    ).resolves.toBe("disabled");
+    await expect(
+      outcome(async () => {
+        throw new Error("Query closed");
+      }),
+    ).resolves.toBe("failed");
+  });
+
+  it("finds the session that runs the call when the request names a subagent session", async () => {
+    const { agent } = setup(async function* () {});
+    const session = agent.sessions["test-session"]!;
+    session.foregroundCalls = new Map([["task-1", "toolu_bash"]]);
+    const backgroundTasks = vi.fn(async () => true);
+    session.query.backgroundTasks = backgroundTasks;
+
+    await expect(
+      agent.runInBackground({ sessionId: "subagent-session", toolCallIds: ["toolu_bash"] }),
+    ).resolves.toEqual({ outcome: "moved" });
+    expect(backgroundTasks).toHaveBeenCalledWith("toolu_bash");
+  });
+
+  it("fails for an unknown session", async () => {
+    const { agent } = setup(async function* () {});
+
+    await expect(
+      agent.runInBackground({ sessionId: "missing", toolCallIds: ["toolu_bash"] }),
+    ).resolves.toEqual({ outcome: "failed" });
+  });
+});

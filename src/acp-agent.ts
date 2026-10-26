@@ -725,6 +725,11 @@ const TURN_NO_RESULT_MESSAGE =
  *  `InitializeResponse._meta.steering.supported`. */
 const STEER_METHOD = "_session/steering";
 const TRUNCATE_METHOD = "_claudeCodePlus/truncate";
+const RUN_IN_BACKGROUND_METHOD = "_claudeCodePlus/runInBackground";
+const RUN_IN_BACKGROUND_META_KEY = "claudeCodePlus/runInBackground";
+const BACKGROUND_TASKS_DISABLED = "Background tasks are disabled in this session.";
+const FOREGROUND_TASK_TYPES = new Set(["local_bash", "local_agent"]);
+const BACKGROUNDABLE_TOOLS = new Set(["Bash", "PowerShell", "Agent", "Task"]);
 const PLUS_META_KEY = "claudeCodePlus";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -736,6 +741,24 @@ function parseTruncateRequest(params: unknown): TruncateRequest {
     throw RequestError.invalidParams(params, "sessionId and clientUserMessageId are required");
   }
   return { sessionId: record.sessionId, clientUserMessageId: record.clientUserMessageId };
+}
+
+export type RunInBackgroundRequest = { sessionId: string; toolCallIds: string[] };
+
+export type RunInBackgroundOutcome = "moved" | "not_found" | "disabled" | "failed";
+
+export type RunInBackgroundResponse = { outcome: RunInBackgroundOutcome };
+
+function parseRunInBackgroundRequest(params: unknown): RunInBackgroundRequest {
+  const record = (params ?? {}) as Partial<RunInBackgroundRequest>;
+  if (
+    typeof record.sessionId !== "string" ||
+    !Array.isArray(record.toolCallIds) ||
+    !record.toolCallIds.every((id) => typeof id === "string")
+  ) {
+    throw RequestError.invalidParams(params, "sessionId and toolCallIds are required");
+  }
+  return { sessionId: record.sessionId, toolCallIds: record.toolCallIds };
 }
 
 function clientUserMessageId(params: PromptRequest): string | undefined {
@@ -1482,6 +1505,7 @@ export type Session = {
    *  `withRunningTerminal`). Only for a client that renders terminals and is
    *  not AIR, which shows the command through its async tasks. */
   backgroundTerminals?: Map<string, { toolCallId: string; parentToolUseId?: string }>;
+  foregroundCalls?: Map<string, string>;
   /** The parent tool call of each subagent that a settle bookend removed from
    *  `liveBackgroundTasks`. The SDK can resume such a subagent under the same
    *  agent id without a new `task_started` (a running `task_updated` patch or
@@ -3028,6 +3052,7 @@ export class ClaudeAcpAgent {
           [PLUS_META_KEY]: {
             clientUserMessageIds: { version: 1 },
             truncate: { version: 1, method: TRUNCATE_METHOD },
+            runInBackground: { version: 1, method: RUN_IN_BACKGROUND_METHOD },
             newThreadCommands: { version: 1, commands: ["clear", "reset", "new"] },
           },
           // Capability marker for the `authStatus` extension: presence means
@@ -4789,6 +4814,39 @@ export class ClaudeAcpAgent {
     return { outcome: "injected" };
   }
 
+  async runInBackground(params: RunInBackgroundRequest): Promise<RunInBackgroundResponse> {
+    const session =
+      this.sessions[params.sessionId] ??
+      Object.values(this.sessions).find((candidate) => {
+        const calls = [...(candidate?.foregroundCalls?.values() ?? [])];
+        return params.toolCallIds.some((toolCallId) => calls.includes(toolCallId));
+      });
+    if (!session) return { outcome: "failed" };
+    const results = await Promise.all(
+      params.toolCallIds.map(async (toolCallId) => {
+        if (toolCallId === "") return { backgrounded: false, error: "No call named" };
+        try {
+          return { backgrounded: await session.query.backgroundTasks(toolCallId) };
+        } catch (error) {
+          this.logger.error("Failed to move a task to the background", String(error));
+          return {
+            backgrounded: false,
+            disabled: String(error).includes(BACKGROUND_TASKS_DISABLED),
+            error: String(error),
+          };
+        }
+      }),
+    );
+    const outcome: RunInBackgroundOutcome = results.some((result) => result.backgrounded)
+      ? "moved"
+      : results.some((result) => "disabled" in result && result.disabled === true)
+        ? "disabled"
+        : results.some((result) => "error" in result && result.error !== undefined)
+          ? "failed"
+          : "not_found";
+    return { outcome };
+  }
+
   async stopAsyncTask(params: AsyncTaskStopRequest): Promise<AsyncTaskStopResponse> {
     const session = this.sessions[params.sessionId];
     const asyncTasks = session?.asyncTaskRuntime;
@@ -5547,6 +5605,62 @@ export class ClaudeAcpAgent {
           },
         },
       });
+    };
+
+    const publishForegroundCall = async (toolCallId: string, foreground: boolean) => {
+      const parentToolUseId = session.toolCallParents?.get(toolCallId);
+      await sendUpdate({
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          _meta: {
+            ...(parentToolUseId ? { claudeCode: { parentToolUseId } } : {}),
+            [RUN_IN_BACKGROUND_META_KEY]: foreground,
+          },
+        },
+      });
+    };
+
+    const trackForegroundCall = async (message: {
+      task_id: string;
+      task_type?: string;
+      tool_use_id?: string;
+      is_backgrounded?: boolean;
+      skip_transcript?: boolean;
+    }) => {
+      const toolUseId = message.tool_use_id;
+      if (
+        message.is_backgrounded === false &&
+        message.skip_transcript !== true &&
+        toolUseId !== undefined &&
+        message.task_type !== undefined &&
+        FOREGROUND_TASK_TYPES.has(message.task_type)
+      ) {
+        const name = session.toolUseCache[toolUseId]?.name;
+        if (
+          !session.emittedToolCalls.has(toolUseId) ||
+          name === undefined ||
+          !BACKGROUNDABLE_TOOLS.has(name)
+        ) {
+          await untrackForegroundCall(message.task_id);
+          return;
+        }
+        const foregroundCalls = (session.foregroundCalls ??= new Map());
+        if (foregroundCalls.get(message.task_id) === toolUseId) return;
+        foregroundCalls.set(message.task_id, toolUseId);
+        await publishForegroundCall(toolUseId, true);
+        return;
+      }
+      await untrackForegroundCall(message.task_id);
+    };
+
+    const untrackForegroundCall = async (taskId: string) => {
+      const toolUseId = session.foregroundCalls?.get(taskId);
+      if (toolUseId === undefined) return;
+      session.foregroundCalls!.delete(taskId);
+      if ([...session.foregroundCalls!.values()].includes(toolUseId)) return;
+      await publishForegroundCall(toolUseId, false);
     };
 
     /** Settles a task. Its request may still be open, and an agent without a
@@ -6910,6 +7024,7 @@ export class ClaudeAcpAgent {
                   },
                   sendUpdate,
                 );
+                await trackForegroundCall(message);
                 await asyncTasks.taskStarted({
                   task_id: message.task_id,
                   task_type: message.task_type,
@@ -6954,6 +7069,7 @@ export class ClaudeAcpAgent {
                   streamedBlocksByParent.delete(message.tool_use_id);
                   droppedStreams.delete(message.tool_use_id);
                 }
+                await untrackForegroundCall(message.task_id);
                 await endBackgroundTerminal(message.task_id);
                 if (message.status === "stopped") {
                   await closeStoppedSubagentToolCalls(message.tool_use_id);
@@ -6968,6 +7084,14 @@ export class ClaudeAcpAgent {
                   break;
                 }
                 await asyncTasks.taskUpdated(message.task_id, message.patch);
+                if (
+                  message.patch.is_backgrounded === true ||
+                  message.patch.status === "completed" ||
+                  message.patch.status === "failed" ||
+                  message.patch.status === "killed"
+                ) {
+                  await untrackForegroundCall(message.task_id);
+                }
                 // A task moved to the background no longer blocks the tool
                 // call that spawned it, nor its requests the foreground work.
                 if (message.patch.is_backgrounded !== undefined) {
@@ -14223,6 +14347,11 @@ export function v1AgentApp(
       TRUNCATE_METHOD,
       { parse: parseTruncateRequest },
       (ctx) => agent.truncateSession(ctx.params),
+    )
+    .onRequest<RunInBackgroundRequest, RunInBackgroundResponse>(
+      RUN_IN_BACKGROUND_METHOD,
+      { parse: parseRunInBackgroundRequest },
+      (ctx) => agent.runInBackground(ctx.params),
     )
     .onRequest<AsyncTaskStopRequest, AsyncTaskStopResponse>(
       ASYNC_TASK_STOP_METHOD,
