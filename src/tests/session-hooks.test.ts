@@ -49,6 +49,7 @@ describe("session hooks with the Claude Code binary", () => {
   let env: Record<string, string | undefined>;
   let settingsFiles: Record<string, string>;
   let logCursor = 0;
+  let agentLogs: string[] = [];
 
   /** A SessionStart hook that writes `tag` to the log. */
   function hooks(tag: string) {
@@ -139,7 +140,10 @@ describe("session hooks with the Claude Code binary", () => {
       sessionUpdate: async () => {},
       requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
     } as unknown as AcpClient;
-    agent = new ClaudeAcpAgent(client, { log: () => {}, error: () => {} });
+    agent = new ClaudeAcpAgent(client, {
+      log: (...args: unknown[]) => agentLogs.push(args.join(" ")),
+      error: () => {},
+    });
   });
 
   afterAll(async () => {
@@ -176,6 +180,22 @@ describe("session hooks with the Claude Code binary", () => {
         expect(await hooksSinceLastCheck()).toEqual(["project", "user"]);
 
         expect(await readSettingsFiles()).toEqual(settingsFiles);
+      }, 60_000);
+
+      it("runs the project hooks of the folder a spare process is claimed for", async () => {
+        const first = await agent.newSession({ cwd, mcpServers: [], _meta: meta() });
+        await finishTurn(first.sessionId);
+        expect(await hooksSinceLastCheck()).toEqual(["project", "user"]);
+        await vi.waitFor(
+          () => expect((agent as unknown as { spareSession?: unknown }).spareSession).toBeDefined(),
+          { timeout: 30_000 },
+        );
+
+        agentLogs = [];
+        const claimed = await agent.newSession({ cwd, mcpServers: [], _meta: meta() });
+        expect(agentLogs.some((line) => line.includes("phase=claimed"))).toBe(true);
+        await finishTurn(claimed.sessionId);
+        expect(await hooksSinceLastCheck()).toEqual(["project", "user"]);
       }, 60_000);
 
       it("replaces and removes IDE hooks on session/load", async () => {
