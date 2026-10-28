@@ -78,6 +78,7 @@ import {
   PermissionMode,
   PermissionResult,
   PreToolUseHookInput,
+  prewarm,
   Query,
   query,
   resolveSettings,
@@ -91,6 +92,7 @@ import {
   SDKUserMessageReplay,
   Settings,
   SlashCommand,
+  SpareProcess,
   ThinkingConfig,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
@@ -2760,6 +2762,49 @@ async function waitForMcpAuthentication(
   return false;
 }
 
+type CreateSessionOptions = {
+  resume?: string;
+  resumeSessionAt?: string;
+  forkSession?: boolean;
+  publicSessionId?: string;
+  permissionMode?: PermissionMode;
+  /** Start a NEW conversation, but under this id instead of a random one.
+   *  `resume` continues a stored conversation and fails when the CLI never
+   *  wrote one; this keeps the ACP session id alive with an empty history.
+   *  The SDK accepts a caller-chosen id as long as `resume` is not set. */
+  reuseSessionId?: string;
+  /** Concrete model id from the resumed transcript's last real assistant
+   *  message. Claude Code restores from this same record, so it lets us
+   *  report the live model without a slow getContextUsage control request. */
+  resumedModelHint?: string | Promise<string | undefined>;
+  /** The state that a replay on the same session uses before this record exists. */
+  replayState?: ReplayState;
+};
+
+type SpareSession = {
+  process: SpareProcess;
+  sessionId: string;
+  fingerprint: string;
+  authEpoch: number;
+  abortController: AbortController;
+  taskState: TaskState;
+};
+
+function spareFingerprint(options: Options): string {
+  const hostLevel: Partial<Options> = { ...options };
+  for (const key of SPARE_CLAIM_KEYS) delete hostLevel[key];
+  return JSON.stringify(hostLevel);
+}
+
+const SPARE_CLAIM_KEYS = [
+  "cwd",
+  "additionalDirectories",
+  "model",
+  "permissionMode",
+  "sessionId",
+  "abortController",
+] as const satisfies readonly (keyof Options)[];
+
 export class ClaudeAcpAgent {
   sessions: {
     [key: string]: Session;
@@ -2793,6 +2838,8 @@ export class ClaudeAcpAgent {
    *  connection. A probe records it at start and publishes only if it has not
    *  moved, so a slow read can never overwrite a newer login or logout. */
   private authEpoch = 0;
+  private spareSession: SpareSession | undefined;
+  private spareStarting = false;
   /** Keeps the "session account told us nothing" note to one line per process
    *  instead of one per session. */
   private loggedUninformativeAccount = false;
@@ -9560,6 +9607,7 @@ export class ClaudeAcpAgent {
 
   /** Tear down all active sessions. Called when the ACP connection closes. */
   async dispose(): Promise<void> {
+    this.closeSpareSession();
     this.sessionIndex.dispose();
     await Promise.all(Object.keys(this.sessions).map((id) => this.teardownSession(id)));
   }
@@ -11625,82 +11673,134 @@ export class ClaudeAcpAgent {
     );
   }
 
-  private async createSession(
+  private takeSpareSession(): SpareSession | undefined {
+    const spare = this.spareSession;
+    this.spareSession = undefined;
+    if (spare && spare.authEpoch !== this.authEpoch) {
+      spare.process.close();
+      return undefined;
+    }
+    return spare;
+  }
+
+  private closeSpareSession(): void {
+    this.takeSpareSession()?.process.close();
+  }
+
+  private startSpareSession(params: NewSessionRequest): void {
+    if (this.spareSession || this.spareStarting) {
+      return;
+    }
+    this.spareStarting = true;
+    this.prewarmSpareSession(params)
+      .catch((error) => this.logger.error(`[session/spare] prewarm failed: ${error}`))
+      .finally(() => {
+        this.spareStarting = false;
+      });
+  }
+
+  private async prewarmSpareSession(params: NewSessionRequest): Promise<void> {
+    const startedAt = performance.now();
+    const sessionId = randomUUID();
+    const authEpoch = this.authEpoch;
+    const state = { abortController: new AbortController(), taskState: new Map() as TaskState };
+    const prepared = await this.buildQueryOptions(
+      params,
+      {},
+      sessionId,
+      undefined,
+      undefined,
+      state,
+    );
+    prepared.settingsManager.dispose();
+    const prewarmOptions: Options = { ...prepared.options };
+    delete prewarmOptions.cwd;
+    delete prewarmOptions.additionalDirectories;
+    const spareProcess = await prewarm({ options: prewarmOptions });
+    if (authEpoch !== this.authEpoch || this.spareSession) {
+      spareProcess.close();
+      return;
+    }
+    const spare: SpareSession = {
+      process: spareProcess,
+      sessionId,
+      fingerprint: spareFingerprint(prepared.options),
+      authEpoch,
+      ...state,
+    };
+    this.spareSession = spare;
+    spareProcess.exited
+      .then(() => {
+        if (this.spareSession === spare) {
+          this.spareSession = undefined;
+        }
+      })
+      .catch((error) => this.logger.error(`[session/spare] exit wait failed: ${error}`));
+    this.logger.log(
+      `[session/spare] sessionId=${sessionId} phase=parked durationMs=${Math.round(performance.now() - startedAt)}`,
+    );
+  }
+
+  private async claimSpareSession(
+    spare: SpareSession,
+    input: Pushable<SDKUserMessage>,
+    options: Options,
+  ): Promise<Query | undefined> {
+    if (options.cwd === undefined || spare.fingerprint !== spareFingerprint(options)) {
+      this.logger.log(`[session/spare] sessionId=${spare.sessionId} phase=skipped reason=options`);
+      spare.process.close();
+      return undefined;
+    }
+    let q: Query | undefined;
+    try {
+      q = spare.process.claim({
+        prompt: input,
+        options: {
+          cwd: options.cwd,
+          additionalDirectories: options.additionalDirectories,
+          model: options.model,
+          permissionMode: options.permissionMode,
+        },
+      });
+      const claimed = await spare.process.claimed;
+      this.logger.log(
+        `[session/spare] sessionId=${spare.sessionId} phase=claimed parkedMs=${claimed.parkedMs ?? "unknown"}`,
+      );
+      return q;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (q && reason.startsWith("option_not_applied")) {
+        this.logger.log(`[session/spare] sessionId=${spare.sessionId} ${reason}`);
+        return q;
+      }
+      this.logger.log(
+        `[session/spare] sessionId=${spare.sessionId} phase=refused reason=${reason}`,
+      );
+      input.end();
+      try {
+        q?.close();
+      } catch (closeError) {
+        this.logger.error("Failed to close refused spare query", closeError);
+      }
+      spare.process.close();
+      return undefined;
+    }
+  }
+
+  private async buildQueryOptions(
     params: NewSessionRequest,
-    creationOpts: {
-      resume?: string;
-      resumeSessionAt?: string;
-      forkSession?: boolean;
-      publicSessionId?: string;
-      permissionMode?: PermissionMode;
-      /** Start a NEW conversation, but under this id instead of a random one.
-       *  `resume` continues a stored conversation and fails when the CLI never
-       *  wrote one; this keeps the ACP session id alive with an empty history.
-       *  The SDK accepts a caller-chosen id as long as `resume` is not set. */
-      reuseSessionId?: string;
-      /** Concrete model id from the resumed transcript's last real assistant
-       *  message. Claude Code restores from this same record, so it lets us
-       *  report the live model without a slow getContextUsage control request. */
-      resumedModelHint?: string | Promise<string | undefined>;
-      /** The state that a replay on the same session uses before this record exists. */
-      replayState?: ReplayState;
-    } = {},
-  ): Promise<NewSessionResponse> {
-    const createStartedAt = performance.now();
-    // Validate `cwd` up front. The ACP spec requires an absolute path, and the
-    // directory must actually exist on the machine running the agent. Without
-    // this check a session is created against a missing directory and the
-    // failure only surfaces later as a confusing "native binary failed to
-    // launch" error from the SDK (see issue #749).
-    await this.validateCwd(params.cwd);
+    creationOpts: CreateSessionOptions,
+    sessionId: string,
+    resumedPermissionMode: string | undefined,
+    timing: SessionTiming | undefined,
+    spare: { abortController: AbortController; taskState: TaskState } | undefined,
+  ) {
     const clientPrompt = clientSystemPrompt(params.systemPrompt);
-
-    // We want to create a new session id unless it is resume,
-    // but not resume + forkSession.
-    let sessionId;
-    if (creationOpts.publicSessionId) {
-      sessionId = creationOpts.publicSessionId;
-    } else if (creationOpts.forkSession) {
-      sessionId = randomUUID();
-    } else if (creationOpts.resume) {
-      sessionId = creationOpts.resume;
-    } else if (creationOpts.reuseSessionId) {
-      // A new conversation that keeps the old id. `resume` stays unset, so the
-      // id below reaches the SDK as `options.sessionId` — the caller-chosen id
-      // of a fresh session.
-      sessionId = creationOpts.reuseSessionId;
-    } else {
-      sessionId = randomUUID();
-    }
-    const timing = new SessionTiming(this.logger, "create", sessionId, createStartedAt);
-    timing.phase("validate-cwd");
-
-    // Most session/load calls already carry a transcript snapshot so history
-    // replay and model restoration share one local read. A few resume paths
-    // intentionally call createSession directly (legacy session/new metadata,
-    // sign-out respawn, provider rerouting), so fill the same fast local hint
-    // here when the caller did not provide it. Never fall back to the slow
-    // getContextUsage control request.
-    // The same tail read gives the permission mode of the resumed session.
-    let resumedModelHint = creationOpts.resumedModelHint;
-    let resumedPermissionMode: string | undefined;
-    let resumedPromptCache: PromptCacheRecord | undefined;
-    if (creationOpts.resume !== undefined) {
-      const withModel = !Object.prototype.hasOwnProperty.call(creationOpts, "resumedModelHint");
-      const tail = await readResumedTail(creationOpts.resume, this.logger, withModel);
-      if (withModel) resumedModelHint = tail.model;
-      resumedPermissionMode = tail.permissionMode;
-      resumedPromptCache = tail.promptCache;
-      timing.phase("resume-transcript");
-    }
-
-    const input = new Pushable<SDKUserMessage>();
-
     const settingsManager = new SettingsManager(params.cwd, {
       logger: this.logger,
     });
     await settingsManager.initialize();
-    timing.phase("settings");
+    timing?.phase("settings");
 
     const mcpServers: Record<string, McpServerConfig> = {};
     if (Array.isArray(params.mcpServers)) {
@@ -11806,12 +11906,14 @@ export class ClaudeAcpAgent {
       userProvidedOptions?.tools ??
       (params._meta?.disableBuiltInTools === true ? [] : { type: "preset", preset: "claude_code" });
 
-    const abortController = userProvidedOptions?.abortController || new AbortController();
+    const abortController =
+      spare?.abortController ?? (userProvidedOptions?.abortController || new AbortController());
 
     // Per-session task state. Created here (rather than in the session record
     // below) so the TaskCreated/TaskCompleted hook callbacks can close over
     // the same Map that the streaming message handler will read from.
-    const taskState: TaskState = creationOpts.replayState?.taskState ?? new Map();
+    const taskState: TaskState =
+      spare?.taskState ?? creationOpts.replayState?.taskState ?? new Map();
 
     // Resolve every workspace root once. The native checkpoint report uses
     // this same set for lexical path validation, and the SDK receives it below.
@@ -12079,12 +12181,114 @@ export class ClaudeAcpAgent {
       options.sessionId = creationOpts.publicSessionId ? randomUUID() : sessionId;
     }
 
+    return {
+      options,
+      settingsManager,
+      configuredSettingsObject,
+      resolvedProvider,
+      providerCacheKey,
+      allowBypass,
+      initialPermissionMode,
+      sessionMeta,
+      userProvidedOptions,
+      forwardSubagentText,
+      abortController,
+      taskState,
+      fileChangeReporter,
+    };
+  }
+
+  private async createSession(
+    params: NewSessionRequest,
+    creationOpts: CreateSessionOptions = {},
+  ): Promise<NewSessionResponse> {
+    const createStartedAt = performance.now();
+    // Validate `cwd` up front. The ACP spec requires an absolute path, and the
+    // directory must actually exist on the machine running the agent. Without
+    // this check a session is created against a missing directory and the
+    // failure only surfaces later as a confusing "native binary failed to
+    // launch" error from the SDK (see issue #749).
+    await this.validateCwd(params.cwd);
+
+    // We want to create a new session id unless it is resume,
+    // but not resume + forkSession.
+    let sessionId;
+    let spare: SpareSession | undefined;
+    if (creationOpts.publicSessionId) {
+      sessionId = creationOpts.publicSessionId;
+    } else if (creationOpts.forkSession) {
+      sessionId = randomUUID();
+    } else if (creationOpts.resume) {
+      sessionId = creationOpts.resume;
+    } else if (creationOpts.reuseSessionId) {
+      // A new conversation that keeps the old id. `resume` stays unset, so the
+      // id below reaches the SDK as `options.sessionId` — the caller-chosen id
+      // of a fresh session.
+      sessionId = creationOpts.reuseSessionId;
+    } else {
+      spare = creationOpts.replayState ? undefined : this.takeSpareSession();
+      sessionId = spare?.sessionId ?? randomUUID();
+    }
+    const timing = new SessionTiming(this.logger, "create", sessionId, createStartedAt);
+    timing.phase("validate-cwd");
+
+    // Most session/load calls already carry a transcript snapshot so history
+    // replay and model restoration share one local read. A few resume paths
+    // intentionally call createSession directly (legacy session/new metadata,
+    // sign-out respawn, provider rerouting), so fill the same fast local hint
+    // here when the caller did not provide it. Never fall back to the slow
+    // getContextUsage control request.
+    // The same tail read gives the permission mode of the resumed session.
+    let resumedModelHint = creationOpts.resumedModelHint;
+    let resumedPermissionMode: string | undefined;
+    let resumedPromptCache: PromptCacheRecord | undefined;
+    if (creationOpts.resume !== undefined) {
+      const withModel = !Object.prototype.hasOwnProperty.call(creationOpts, "resumedModelHint");
+      const tail = await readResumedTail(creationOpts.resume, this.logger, withModel);
+      if (withModel) resumedModelHint = tail.model;
+      resumedPermissionMode = tail.permissionMode;
+      resumedPromptCache = tail.promptCache;
+      timing.phase("resume-transcript");
+    }
+
+    let input = new Pushable<SDKUserMessage>();
+
+    const prepared = await this.buildQueryOptions(
+      params,
+      creationOpts,
+      sessionId,
+      resumedPermissionMode,
+      timing,
+      spare,
+    );
+    const {
+      options,
+      settingsManager,
+      configuredSettingsObject,
+      resolvedProvider,
+      providerCacheKey,
+      allowBypass,
+      initialPermissionMode,
+      sessionMeta,
+      userProvidedOptions,
+      forwardSubagentText,
+      taskState,
+      fileChangeReporter,
+    } = prepared;
+    let abortController = prepared.abortController;
+
     // Handle abort controller from meta options
     if (abortController?.signal.aborted) {
       throw new Error("Cancelled");
     }
 
-    const q = query({
+    let q = spare ? await this.claimSpareSession(spare, input, options) : undefined;
+    if (spare && !q) {
+      abortController = userProvidedOptions?.abortController || new AbortController();
+      options.abortController = abortController;
+      input = new Pushable<SDKUserMessage>();
+    }
+    q ??= query({
       prompt: input,
       options,
     });
@@ -12385,6 +12589,7 @@ export class ClaudeAcpAgent {
       };
       timing.phase("register");
       this.refreshContextWindowInBackground(sessionId, this.sessions[sessionId]);
+      this.startSpareSession(params);
 
       return {
         sessionId,

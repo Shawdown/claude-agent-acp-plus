@@ -30,6 +30,16 @@ let mcpAuthenticateImpl: (serverName: string) => Promise<{
   requiresUserAction: boolean;
   callbackExpected: boolean;
 }>;
+type FakeSpare = {
+  options: Options;
+  claim: ReturnType<typeof vi.fn>;
+  close: ReturnType<typeof vi.fn>;
+  claimed: Promise<{ parkedMs?: number }>;
+  exited: Promise<void>;
+};
+let spares: FakeSpare[];
+let spareClaimResult: () => Promise<{ parkedMs?: number }>;
+let prewarmEnabled: boolean;
 vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
   const actual = await vi.importActual<typeof import("@anthropic-ai/claude-agent-sdk")>(
     "@anthropic-ai/claude-agent-sdk",
@@ -57,6 +67,26 @@ vi.mock("@anthropic-ai/claude-agent-sdk", async () => {
       });
     },
     getSessionMessages: vi.fn(() => sessionMessagesResult()),
+    prewarm: async (args: { options: Options }) => {
+      if (!prewarmEnabled) {
+        throw new Error("prewarm disabled in this test");
+      }
+      let claimedPromise: Promise<{ parkedMs?: number }> = new Promise(() => {});
+      const spare: FakeSpare = {
+        options: args.options,
+        claim: vi.fn(() => {
+          claimedPromise = spareClaimResult();
+          return makeMockQuery({ initializationResult: async () => initializationResponse() });
+        }),
+        close: vi.fn(),
+        get claimed() {
+          return claimedPromise;
+        },
+        exited: new Promise(() => {}),
+      };
+      spares.push(spare);
+      return spare;
+    },
   };
 });
 
@@ -107,6 +137,9 @@ describe("createSession options merging", () => {
     setModelImpl = undefined;
     interruptImpl = undefined;
     closeSpy = vi.fn<() => void>();
+    spares = [];
+    spareClaimResult = async () => ({ parkedMs: 5 });
+    prewarmEnabled = false;
     mcpServerStatusResult = async () => [];
     mcpAuthenticateImpl = async () => ({
       requiresUserAction: false,
@@ -161,6 +194,67 @@ describe("createSession options merging", () => {
       expect(capturedOptions).toBe(previousOptions);
     });
   }
+
+  describe("spare session", () => {
+    async function parkSpare(params: { cwd: string; mcpServers: [] }) {
+      prewarmEnabled = true;
+      await agent.newSession(params);
+      await vi.waitFor(() =>
+        expect((agent as unknown as { spareSession?: unknown }).spareSession).toBeDefined(),
+      );
+      expect(spares).toHaveLength(1);
+      return spares[0];
+    }
+
+    it("starts the next new session from the parked process", async () => {
+      const cwd = process.cwd();
+      const spare = await parkSpare({ cwd, mcpServers: [] });
+      expect(spare.options.cwd).toBeUndefined();
+      const firstOptions = capturedOptions;
+
+      const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+
+      expect(capturedOptions).toBe(firstOptions);
+      expect(spare.claim).toHaveBeenCalledTimes(1);
+      expect(spare.claim.mock.calls[0][0].options.cwd).toBe(cwd);
+      expect(sessionId).toBe(spare.options.sessionId);
+      expect(spare.close).not.toHaveBeenCalled();
+    });
+
+    it("falls back to a fresh query when the session options differ", async () => {
+      const cwd = process.cwd();
+      const spare = await parkSpare({ cwd, mcpServers: [] });
+      const firstOptions = capturedOptions;
+
+      const { sessionId } = await agent.newSession({
+        cwd,
+        mcpServers: [],
+        _meta: { claudeCode: { options: { maxTurns: 3 } } },
+      });
+
+      expect(spare.claim).not.toHaveBeenCalled();
+      expect(spare.close).toHaveBeenCalled();
+      expect(capturedOptions).not.toBe(firstOptions);
+      expect(capturedOptions?.maxTurns).toBe(3);
+      expect(sessionId).toBe(spare.options.sessionId);
+    });
+
+    it("falls back to a fresh query with a new abort controller when the claim is refused", async () => {
+      const cwd = process.cwd();
+      const spare = await parkSpare({ cwd, mcpServers: [] });
+      spareClaimResult = async () => {
+        throw new Error("cwd_not_found");
+      };
+      const spareController = spare.options.abortController;
+
+      await agent.newSession({ cwd, mcpServers: [] });
+
+      expect(spare.claim).toHaveBeenCalledTimes(1);
+      expect(spare.close).toHaveBeenCalled();
+      expect(capturedOptions?.abortController).toBeDefined();
+      expect(capturedOptions?.abortController).not.toBe(spareController);
+    });
+  });
 
   describe("allowDangerouslySkipPermissions", () => {
     it("requests bypass capability by default and mirrors it in the mode catalog", async () => {
