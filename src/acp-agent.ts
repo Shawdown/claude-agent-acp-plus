@@ -8073,10 +8073,10 @@ export class ClaudeAcpAgent {
             } finally {
               if (!isAutonomousResult) {
                 session.emittedAssistantText = false;
-                // The early exits above (cancelled guard, refusal) skip the
-                // pre-settle reset; idempotent, so a no-op on the normal path.
-                await compaction.reset();
               }
+              // The early exits above (cancelled guard, refusal) skip the
+              // pre-settle reset; idempotent, so a no-op on the normal path.
+              await compaction.reset();
             }
             break;
           }

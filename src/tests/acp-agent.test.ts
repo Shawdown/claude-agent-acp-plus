@@ -12080,6 +12080,273 @@ describe("stop reason propagation", () => {
     expect((err as { data: unknown }).data).toEqual({ errorKind: "rate_limit" });
   });
 
+  it("rejects with the usage limit when it hits right after a background shell starts", async () => {
+    const agent = createMockAgent();
+    const limit = createAssistantError(
+      "rate_limit",
+      "You've hit your session limit · resets 2:50pm (Europe/Belgrade)",
+    );
+    limit.message.model = "<synthetic>";
+    injectSession(agent, [
+      {
+        type: "assistant",
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        message: {
+          id: "msg-tool",
+          type: "message",
+          role: "assistant",
+          model: "claude-sonnet-4-20250514",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_bg",
+              name: "PowerShell",
+              input: { command: "python calib.py", run_in_background: true },
+            },
+          ],
+          stop_reason: "tool_use",
+          stop_sequence: null,
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      },
+      {
+        type: "user",
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_bg",
+              content:
+                "Command running in background with ID: blarvqzt3. Output is being written to: C:/tmp/blarvqzt3.output",
+            },
+          ],
+        },
+      },
+      {
+        type: "system",
+        subtype: "task_started",
+        task_id: "blarvqzt3",
+        task_type: "local_bash",
+        description: "python calib.py",
+        is_backgrounded: true,
+        tool_use_id: "toolu_bg",
+        uuid: randomUUID(),
+        session_id: "test-session",
+      },
+      limit,
+      createResultMessage({
+        subtype: "success",
+        stop_reason: "stop_sequence",
+        is_error: true,
+        result: "You've hit your session limit · resets 2:50pm (Europe/Belgrade)",
+      }),
+    ]);
+
+    const err = await agent
+      .prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "test" }],
+      })
+      .then(
+        () => null,
+        (e) => e,
+      );
+
+    expect(err).not.toBeNull();
+    expect((err as { data: unknown }).data).toEqual({ errorKind: "rate_limit" });
+  });
+
+  it("tells the client about a usage limit hit by an autonomous turn", async () => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    const limitText = "You've hit your session limit · resets 2:50pm (Europe/Belgrade)";
+    const limit = createAssistantError("rate_limit", limitText);
+    limit.message.model = "<synthetic>";
+    let releaseAutonomous!: () => void;
+    const autonomousGate = new Promise<void>((resolve) => {
+      releaseAutonomous = resolve;
+    });
+    const input = new Pushable<any>();
+    async function* messageGenerator() {
+      const iter = input[Symbol.asyncIterator]();
+      const { value: userMessage, done } = await iter.next();
+      if (!done && userMessage) {
+        yield {
+          type: "user",
+          message: userMessage.message,
+          parent_tool_use_id: null,
+          uuid: userMessage.uuid,
+          session_id: "test-session",
+          isReplay: true,
+        };
+      }
+      yield createResultMessage({ subtype: "success", stop_reason: "end_turn", is_error: false });
+      await autonomousGate;
+      yield {
+        type: "user",
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        isReplay: true,
+        origin: { kind: "task-notification" },
+        message: {
+          role: "user",
+          content:
+            "<task-notification>\n<task-id>bg1</task-id>\n<status>completed</status>\n</task-notification>",
+        },
+      };
+      yield limit;
+      yield {
+        ...createResultMessage({
+          subtype: "success",
+          stop_reason: "stop_sequence",
+          is_error: true,
+          result: limitText,
+        }),
+        origin: { kind: "task-notification" },
+      };
+    }
+    agent.sessions["test-session"] = mockSessionState({
+      query: wrapQuery(messageGenerator()),
+      input,
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+    releaseAutonomous();
+
+    await vi.waitFor(() =>
+      expect(
+        updates.some(
+          ({ update }) =>
+            update.sessionUpdate === "agent_message_chunk" &&
+            update.content.type === "text" &&
+            update.content.text.includes("session limit"),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("tells the client about a usage limit hit after an autonomous turn compacted", async () => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    const limitText = "You've hit your session limit · resets 2:50pm (Europe/Belgrade)";
+    const limit = createAssistantError("rate_limit", limitText);
+    limit.message.model = "<synthetic>";
+    let releaseAutonomous!: () => void;
+    const autonomousGate = new Promise<void>((resolve) => {
+      releaseAutonomous = resolve;
+    });
+    const input = new Pushable<any>();
+    async function* messageGenerator() {
+      const iter = input[Symbol.asyncIterator]();
+      const { value: userMessage, done } = await iter.next();
+      if (!done && userMessage) {
+        yield {
+          type: "user",
+          message: userMessage.message,
+          parent_tool_use_id: null,
+          uuid: userMessage.uuid,
+          session_id: "test-session",
+          isReplay: true,
+        };
+      }
+      yield createResultMessage({ subtype: "success", stop_reason: "end_turn", is_error: false });
+      await autonomousGate;
+      yield {
+        type: "user",
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        isReplay: true,
+        origin: { kind: "task-notification" },
+        message: {
+          role: "user",
+          content:
+            "<task-notification>\n<task-id>bg0</task-id>\n<status>completed</status>\n</task-notification>",
+        },
+      };
+      yield {
+        type: "system",
+        subtype: "status",
+        status: "compacting",
+        uuid: "compact-start",
+        session_id: "test-session",
+      };
+      yield {
+        type: "system",
+        subtype: "compact_boundary",
+        compact_metadata: { trigger: "auto", pre_tokens: 1000 },
+        uuid: randomUUID(),
+        session_id: "test-session",
+      };
+      yield {
+        ...createResultMessage({ subtype: "success", stop_reason: "end_turn", is_error: false }),
+        origin: { kind: "task-notification" },
+      };
+      yield {
+        type: "user",
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        isReplay: true,
+        origin: { kind: "task-notification" },
+        message: {
+          role: "user",
+          content:
+            "<task-notification>\n<task-id>bg1</task-id>\n<status>completed</status>\n</task-notification>",
+        },
+      };
+      yield limit;
+      yield {
+        ...createResultMessage({
+          subtype: "success",
+          stop_reason: "stop_sequence",
+          is_error: true,
+          result: limitText,
+        }),
+        origin: { kind: "task-notification" },
+      };
+    }
+    agent.sessions["test-session"] = mockSessionState({
+      query: wrapQuery(messageGenerator()),
+      input,
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+    releaseAutonomous();
+
+    await vi.waitFor(() =>
+      expect(
+        updates.some(
+          ({ update }) =>
+            update.sessionUpdate === "agent_message_chunk" &&
+            update.content.type === "text" &&
+            update.content.text.includes("session limit"),
+        ),
+      ).toBe(true),
+    );
+  });
+
   it("omits errorKind data when no SDKAssistantMessage.error was observed", async () => {
     const agent = createMockAgent();
     injectSession(agent, [
