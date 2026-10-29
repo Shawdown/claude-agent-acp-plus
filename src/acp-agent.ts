@@ -296,6 +296,20 @@ import {
   TaskState,
   unregisterHookCallback,
 } from "./tools.js";
+import {
+  BACKGROUND_TASK_META_KEY,
+  BACKGROUND_TASK_OUTPUT_METHOD,
+  BackgroundTaskDisplay,
+  type BackgroundTaskOutputRequest,
+  type BackgroundTaskOutputResponse,
+  type BackgroundTaskState,
+  type BackgroundTaskStopRequest,
+  type BackgroundTaskStopResponse,
+  STOP_BACKGROUND_TASK_METHOD,
+  backgroundTaskReplyMeta,
+  parseBackgroundTaskOutputRequest,
+  parseBackgroundTaskStopRequest,
+} from "./background-task-display.js";
 import { previewPatchContent } from "./diff.js";
 import { backgroundedBashToolCall, withRunningTerminal } from "./tool-calls/background.js";
 import { ChangedMetaFilter } from "./tool-calls/changed-meta-filter.js";
@@ -1544,6 +1558,9 @@ export type Session = {
   /** Session-owned async task controller. Prompt cancellation intentionally
    *  does not finish it because background work may outlive a prompt. */
   asyncTaskRuntime?: AsyncTaskRuntime;
+  /** Background tasks as a client without AIR async tasks is told about them,
+   *  on their tool calls (see `BACKGROUND_TASK_META_KEY`). */
+  backgroundTaskDisplay?: BackgroundTaskDisplay;
   /** The consumer's compaction lifecycle, exposed so the PostCompact hook can
    *  hand it the retained summary. */
   contextCompaction?: ContextCompactionLifecycle;
@@ -3102,6 +3119,15 @@ export class ClaudeAcpAgent {
             clientUserMessageIds: { version: 1 },
             truncate: { version: 1, method: TRUNCATE_METHOD },
             runInBackground: { version: 1, method: RUN_IN_BACKGROUND_METHOD },
+            ...(this.toolCallCapabilities.air.client
+              ? {}
+              : {
+                  backgroundTasks: {
+                    version: 1,
+                    stopMethod: STOP_BACKGROUND_TASK_METHOD,
+                    outputMethod: BACKGROUND_TASK_OUTPUT_METHOD,
+                  },
+                }),
             newThreadCommands: { version: 1, commands: ["clear", "reset", "new"] },
           },
           // Capability marker for the `authStatus` extension: presence means
@@ -4908,6 +4934,54 @@ export class ClaudeAcpAgent {
     return { outcome };
   }
 
+  async stopBackgroundTask(params: BackgroundTaskStopRequest): Promise<BackgroundTaskStopResponse> {
+    const session = this.sessions[params.sessionId];
+    const display = session?.backgroundTaskDisplay;
+    if (!session || !display?.isRunning(params.taskId)) return { stopped: false };
+    display.noteStopRequested(params.taskId);
+    try {
+      await session.query.stopTask(params.taskId);
+    } catch (error) {
+      display.forgetStopRequest(params.taskId);
+      throw error;
+    }
+    return { stopped: true };
+  }
+
+  /** The end of a background task's output. Claude Code reads it back for a
+   *  shell or Monitor task (`get_task_output`, which the SDK's `Query` type
+   *  does not declare yet); for others, and for a CLI without that request,
+   *  the output file that the tool result or `task_notification` named is
+   *  read instead. */
+  async backgroundTaskOutput(
+    params: BackgroundTaskOutputRequest,
+  ): Promise<BackgroundTaskOutputResponse> {
+    const session = this.sessions[params.sessionId];
+    if (!session) return { output: "", truncated: false };
+    const query = session.query as unknown as {
+      getTaskOutput?: (taskId: string) => Promise<{ output: string; truncated: boolean }>;
+    };
+    if (typeof query.getTaskOutput === "function") {
+      try {
+        const { output, truncated } = await query.getTaskOutput(params.taskId);
+        return { output, truncated };
+      } catch (error) {
+        this.logger.log(`Claude Code did not read task ${params.taskId}'s output: ${error}`);
+      }
+    }
+    try {
+      return (
+        (await session.backgroundTaskDisplay?.outputFileTail(params.taskId)) ?? {
+          output: "",
+          truncated: false,
+        }
+      );
+    } catch (error) {
+      this.logger.error(`Failed to read task ${params.taskId}'s output file`, String(error));
+      return { output: "", truncated: false };
+    }
+  }
+
   async stopAsyncTask(params: AsyncTaskStopRequest): Promise<AsyncTaskStopResponse> {
     const session = this.sessions[params.sessionId];
     const asyncTasks = session?.asyncTaskRuntime;
@@ -5079,7 +5153,36 @@ export class ClaudeAcpAgent {
       logError: (message, error) => this.logger.error(message, error),
     });
     session.contextCompaction = compaction;
-    const sendUpdate = async (notification: AcpSessionNotification) => {
+    // AIR clients get background tasks as async tasks instead.
+    const taskDisplay = this.toolCallCapabilities.air.client
+      ? undefined
+      : (session.backgroundTaskDisplay ??= new BackgroundTaskDisplay());
+    const turnRunning = () => !!session.activeTurn && !session.activeTurn.settled;
+    /** The first reply text while no turn runs is Claude Code's answer to the
+     *  notifications of the background tasks that ended meanwhile, so it
+     *  names them (see `BACKGROUND_TASK_REPLY_META_KEY`). */
+    const withBackgroundTaskReply = (
+      notification: AcpSessionNotification,
+    ): AcpSessionNotification => {
+      const { update } = notification;
+      if (
+        !taskDisplay ||
+        update.sessionUpdate !== "agent_message_chunk" ||
+        (update._meta?.claudeCode as { parentToolUseId?: string | null } | undefined)
+          ?.parentToolUseId ||
+        turnRunning()
+      ) {
+        return notification;
+      }
+      const replyTasks = taskDisplay.takeReplyTasks();
+      if (replyTasks.length === 0) return notification;
+      return {
+        ...notification,
+        update: { ...update, _meta: { ...update._meta, ...backgroundTaskReplyMeta(replyTasks) } },
+      };
+    };
+    const sendUpdate = async (incoming: AcpSessionNotification) => {
+      const notification = withBackgroundTaskReply(incoming);
       const { update } = notification;
       const claudeMeta = update._meta?.claudeCode as
         { parentToolUseId?: string | null; toolName?: string } | undefined;
@@ -5334,6 +5437,7 @@ export class ClaudeAcpAgent {
      *  result isn't wrongly skipped. */
     const activateTurn = (turn: Turn) => {
       session.activeTurn = turn;
+      taskDisplay?.userTurnStarted();
       session.cancelled = false;
       session.cancelledPrompts = undefined;
       compaction.resume();
@@ -5663,6 +5767,30 @@ export class ClaudeAcpAgent {
               ? { claudeCode: { parentToolUseId: terminal.parentToolUseId } }
               : {}),
             terminal_exit: { terminal_id: terminal.toolCallId, exit_code: null, signal: null },
+          },
+        },
+      });
+    };
+
+    /** Parent tool call of each background task's tool call, kept from its
+     *  first update: `toolCallParents` drops it once the tool call ends, and a
+     *  background task outlives its tool call. */
+    const backgroundTaskParents = new Map<string, string>();
+    const publishBackgroundTask = async (state: BackgroundTaskState | undefined) => {
+      if (!state) return;
+      const parentToolUseId =
+        backgroundTaskParents.get(state.toolCallId) ??
+        session.toolCallParents?.get(state.toolCallId);
+      if (parentToolUseId) backgroundTaskParents.set(state.toolCallId, parentToolUseId);
+      if (state.status !== "running") backgroundTaskParents.delete(state.toolCallId);
+      await sendUpdate({
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: state.toolCallId,
+          _meta: {
+            ...(parentToolUseId ? { claudeCode: { parentToolUseId } } : {}),
+            [BACKGROUND_TASK_META_KEY]: state,
           },
         },
       });
@@ -7086,6 +7214,25 @@ export class ClaudeAcpAgent {
                   sendUpdate,
                 );
                 await trackForegroundCall(message);
+                if (taskDisplay && message.tool_use_id && message.skip_transcript !== true) {
+                  const input = session.toolUseCache[message.tool_use_id]?.input as
+                    { command?: unknown; description?: unknown } | undefined;
+                  await publishBackgroundTask(
+                    taskDisplay.taskStarted(
+                      {
+                        taskId: message.task_id,
+                        toolCallId: message.tool_use_id,
+                        taskType: message.task_type,
+                        description:
+                          typeof input?.description === "string" && input.description.trim()
+                            ? input.description
+                            : message.description,
+                        ...(typeof input?.command === "string" ? { command: input.command } : {}),
+                      },
+                      message.is_backgrounded === true,
+                    ),
+                  );
+                }
                 await asyncTasks.taskStarted({
                   task_id: message.task_id,
                   task_type: message.task_type,
@@ -7132,6 +7279,13 @@ export class ClaudeAcpAgent {
                 }
                 await untrackForegroundCall(message.task_id);
                 await endBackgroundTerminal(message.task_id);
+                await publishBackgroundTask(
+                  taskDisplay?.taskEnded(message.task_id, message.status, {
+                    summary: message.summary,
+                    outputFile: message.output_file,
+                    turnRunning: turnRunning(),
+                  }),
+                );
                 if (message.status === "stopped") {
                   await closeStoppedSubagentToolCalls(message.tool_use_id);
                 }
@@ -7159,6 +7313,9 @@ export class ClaudeAcpAgent {
                   const task = session.liveBackgroundTasks.get(message.task_id);
                   if (task) task.backgrounded = message.patch.is_backgrounded;
                   this.syncAwaitingUser(params.sessionId, session);
+                  if (message.patch.is_backgrounded) {
+                    await publishBackgroundTask(taskDisplay?.taskBackgrounded(message.task_id));
+                  }
                 }
                 // terminal-status task_updated patch and a (deduplicated)
                 // task_notification when a task settles, but only the patch is
@@ -7185,6 +7342,13 @@ export class ClaudeAcpAgent {
                     droppedStreams.delete(parentToolUseId);
                   }
                   await endBackgroundTerminal(message.task_id);
+                  await publishBackgroundTask(
+                    taskDisplay?.taskEnded(
+                      message.task_id,
+                      message.patch.status === "killed" ? "stopped" : message.patch.status,
+                      { turnRunning: turnRunning() },
+                    ),
+                  );
                   if (message.patch.status === "killed") {
                     await closeStoppedSubagentToolCalls(parentToolUseId);
                   }
@@ -7363,6 +7527,12 @@ export class ClaudeAcpAgent {
               case "background_tasks_changed":
                 session.backgroundTaskList = message.tasks;
                 await asyncTasks.backgroundTasksChanged(message.tasks);
+                for (const ended of taskDisplay?.liveTasksChanged(
+                  new Set(message.tasks.map((task) => task.task_id)),
+                  turnRunning(),
+                ) ?? []) {
+                  await publishBackgroundTask(ended);
+                }
                 // A level signal: the full live background-task set on every
                 // membership change, with REPLACE semantics. Used only to
                 // reconcile `liveBackgroundTasks` — dropping (or, for
@@ -8755,7 +8925,21 @@ export class ClaudeAcpAgent {
                 message.tool_use_result,
                 session.toolUseCache,
               );
-              if (backgroundBashTask) await asyncTasks.taskBackgrounded(backgroundBashTask);
+              if (backgroundBashTask) {
+                await asyncTasks.taskBackgrounded(backgroundBashTask);
+                await publishBackgroundTask(
+                  taskDisplay?.taskBackgrounded(backgroundBashTask.taskId, {
+                    toolCallId: backgroundBashTask.toolCallId,
+                    taskType: "local_bash",
+                    ...(typeof backgroundBashTask.description === "string"
+                      ? { command: backgroundBashTask.description }
+                      : {}),
+                    ...(typeof backgroundBashTask.outputFilePath === "string"
+                      ? { outputFile: backgroundBashTask.outputFilePath }
+                      : {}),
+                  }),
+                );
+              }
               // The command's terminal runs until its task ends, unless the
               // task has ended already (a fast command can end before the tool
               // result comes).
@@ -14610,6 +14794,16 @@ export function v1AgentApp(
       RUN_IN_BACKGROUND_METHOD,
       { parse: parseRunInBackgroundRequest },
       (ctx) => agent.runInBackground(ctx.params),
+    )
+    .onRequest<BackgroundTaskStopRequest, BackgroundTaskStopResponse>(
+      STOP_BACKGROUND_TASK_METHOD,
+      { parse: parseBackgroundTaskStopRequest },
+      (ctx) => agent.stopBackgroundTask(ctx.params),
+    )
+    .onRequest<BackgroundTaskOutputRequest, BackgroundTaskOutputResponse>(
+      BACKGROUND_TASK_OUTPUT_METHOD,
+      { parse: parseBackgroundTaskOutputRequest },
+      (ctx) => agent.backgroundTaskOutput(ctx.params),
     )
     .onRequest<AsyncTaskStopRequest, AsyncTaskStopResponse>(
       ASYNC_TASK_STOP_METHOD,

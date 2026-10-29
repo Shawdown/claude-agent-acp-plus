@@ -664,7 +664,8 @@ export function noteGeneratedId(id: string): void {
  * - `process.execPath` in a `command` key;
  * - the exact prefix `process.argv.slice(1)` of an `args` array;
  * - the version of this adapter in a `version` key;
- * - the time in a `lastRequestAt` or `compactedAt` key;
+ * - the time in a `lastRequestAt` or `compactedAt` key, and the epoch
+ *   milliseconds in a `startedAt` or `endedAt` key of a background task;
  * - the session id, and the ids in `generated` (the ids that `randomUUID`
  *   generated during the run). Each id gets a name in the order of its first
  *   appearance, so a message that names a wrong id still differs.
@@ -682,6 +683,7 @@ export function normalize(
   const home = os.homedir();
   const argv = process.argv.slice(1);
   const visit = (node: unknown, key?: string): unknown => {
+    if (typeof node === "number" && (key === "startedAt" || key === "endedAt")) return "<time>";
     if (typeof node === "string") {
       // A terminal-auth command reruns this Node binary, whose path depends on
       // the machine. Any other command stays as it is, so a recording shows it.

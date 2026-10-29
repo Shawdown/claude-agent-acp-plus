@@ -28717,6 +28717,157 @@ describe("run in background", () => {
       agent.runInBackground({ sessionId: "missing", toolCallIds: ["toolu_bash"] }),
     ).resolves.toEqual({ outcome: "failed" });
   });
+
+  function backgroundTasks(updates: SessionNotification[]) {
+    return updates.flatMap(({ update }) =>
+      update.sessionUpdate === "tool_call_update" &&
+      update._meta?.["claudeCodePlus/backgroundTask"] !== undefined
+        ? [update._meta["claudeCodePlus/backgroundTask"] as Record<string, unknown>]
+        : [],
+    );
+  }
+
+  function taskNotification(taskId: string, toolUseId: string, status: string) {
+    return {
+      type: "system",
+      subtype: "task_notification",
+      task_id: taskId,
+      tool_use_id: toolUseId,
+      status,
+      output_file: "",
+      summary: `Background command ${status}`,
+      uuid: randomUUID(),
+      session_id: "test-session",
+    };
+  }
+
+  function reply(text: string) {
+    return {
+      type: "assistant",
+      uuid: randomUUID(),
+      session_id: "test-session",
+      parent_tool_use_id: null,
+      message: {
+        id: `msg-${randomUUID()}`,
+        model: "claude-sonnet-4-5",
+        role: "assistant",
+        type: "message",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text }],
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    };
+  }
+
+  function recordingSetup(makeGenerator: (input: Pushable<any>) => AsyncGenerator<any>) {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (notification: SessionNotification) => {
+          updates.push(notification);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    injectGeneratorSession(agent, makeGenerator);
+    return { agent, updates };
+  }
+
+  it("reports a background task on its tool call from start to end", async () => {
+    const { agent, updates } = recordingSetup(async function* (input) {
+      const { value: prompt } = await input[Symbol.asyncIterator]().next();
+      yield userEcho(prompt);
+      yield toolUse("toolu_bash", "Bash");
+      yield taskStarted("task-1", "toolu_bash", { is_backgrounded: true });
+      yield taskNotification("task-1", "toolu_bash", "completed");
+      yield result();
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+    expect(backgroundTasks(updates)).toEqual([
+      expect.objectContaining({
+        taskId: "task-1",
+        toolCallId: "toolu_bash",
+        command: "sleep 60",
+        status: "running",
+      }),
+      expect.objectContaining({
+        taskId: "task-1",
+        status: "completed",
+        summary: "Background command completed",
+      }),
+    ]);
+  });
+
+  it("names the tasks that ended between turns on the reply that follows", async () => {
+    const { agent, updates } = recordingSetup(async function* (input) {
+      const iterator = input[Symbol.asyncIterator]();
+      const { value: prompt } = await iterator.next();
+      yield userEcho(prompt);
+      yield toolUse("toolu_bash", "Bash");
+      yield taskStarted("task-1", "toolu_bash", { is_backgrounded: true });
+      yield result();
+      yield taskNotification("task-1", "toolu_bash", "completed");
+      yield reply("The tests passed.");
+      yield result();
+      await iterator.next();
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+    await vi.waitFor(() =>
+      expect(updates.some(({ update }) => update.sessionUpdate === "agent_message_chunk")).toBe(
+        true,
+      ),
+    );
+
+    const chunks = updates.flatMap(({ update }) =>
+      update.sessionUpdate === "agent_message_chunk" ? [update] : [],
+    );
+    expect(chunks[0]?._meta?.["claudeCodePlus/backgroundTaskReply"]).toEqual({
+      tasks: [{ taskId: "task-1", toolCallId: "toolu_bash" }],
+    });
+  });
+
+  it("stops a running background task and marks it stopped by the client", async () => {
+    const { agent, updates } = recordingSetup(async function* (input) {
+      const { value: prompt } = await input[Symbol.asyncIterator]().next();
+      yield userEcho(prompt);
+      yield toolUse("toolu_bash", "Bash");
+      yield taskStarted("task-1", "toolu_bash", { is_backgrounded: true });
+      yield result();
+    });
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+    const session = agent.sessions["test-session"]!;
+    const stopTask = vi.fn(async () => {});
+    session.query.stopTask = stopTask;
+
+    await expect(
+      agent.stopBackgroundTask({ sessionId: "test-session", taskId: "task-1" }),
+    ).resolves.toEqual({ stopped: true });
+    expect(stopTask).toHaveBeenCalledWith("task-1");
+    await expect(
+      agent.stopBackgroundTask({ sessionId: "test-session", taskId: "unknown" }),
+    ).resolves.toEqual({ stopped: false });
+
+    expect(
+      session.backgroundTaskDisplay?.taskEnded("task-1", "failed", { turnRunning: false }),
+    ).toMatchObject({ status: "stopped", stoppedByClient: true });
+    expect(backgroundTasks(updates)).toHaveLength(1);
+  });
+
+  it("reads a task's output through Claude Code", async () => {
+    const { agent } = recordingSetup(async function* () {});
+    const session = agent.sessions["test-session"]!;
+    (session.query as unknown as { getTaskOutput: unknown }).getTaskOutput = vi.fn(async () => ({
+      output: "ok\n",
+      truncated: false,
+    }));
+
+    await expect(
+      agent.backgroundTaskOutput({ sessionId: "test-session", taskId: "task-1" }),
+    ).resolves.toEqual({ output: "ok\n", truncated: false });
+  });
 });
 
 describe("restarting a conversation", () => {

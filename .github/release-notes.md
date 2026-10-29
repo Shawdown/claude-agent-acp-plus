@@ -2,7 +2,7 @@ Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the
 
 ## What's new in this release
 
-- Editing a message after switching the model keeps the model you picked. Before, the rewound conversation came back on the model of the transcript's last reply while Zed's picker still showed the new one.
+- Background tasks are reported to Zed. Each tool call that runs a command or subagent in the background carries the task's status, run time and summary, a reply Claude starts on its own after a task finishes names that task, and Zed can stop a task or read its output (the last 8 KiB).
 
 ## Install
 

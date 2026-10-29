@@ -43,7 +43,11 @@ export const AIR_ONLY_META_KEYS = new Set([
   "_askUserQuestionCustomAnswer",
 ]);
 
-export const FORK_ONLY_META_KEYS = new Set(["claudeCodePlus/promptCache"]);
+export const FORK_ONLY_META_KEYS = new Set([
+  "claudeCodePlus/promptCache",
+  "claudeCodePlus/backgroundTask",
+  "claudeCodePlus/backgroundTaskReply",
+]);
 
 /** The `_meta.claudeCode` keys that exist only for AIR. */
 export const AIR_ONLY_CLAUDE_CODE_KEYS = new Set(["title", "subagent", "skill", "skillPath"]);
@@ -255,6 +259,16 @@ function withoutForkOnlyKeys(record: Recorded): Recorded {
   return { ...record, payload: { ...payload, update: stripped } } as Recorded;
 }
 
+/** A `tool_call_update` that names its tool call and nothing else, such as one
+ *  that carried only `claudeCodePlus/backgroundTask` before that key was
+ *  stripped. */
+function isEmptyToolCallUpdate(update: Json | undefined): boolean {
+  return (
+    update?.sessionUpdate === "tool_call_update" &&
+    Object.keys(update).every((key) => key === "sessionUpdate" || key === "toolCallId")
+  );
+}
+
 /**
  * Returns the differences between the baseline and the current traffic that
  * the compatibility rule does not allow. An empty list means compatible.
@@ -266,9 +280,9 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]): 
       const update = updateOf(record);
       return !(update?.sessionUpdate === "session_info_update" && Object.keys(update).length === 1);
     });
-  const current = traffic.map((record) =>
-    withoutSessionCapability(withoutForkOnlyKeys(record), "systemPrompt"),
-  );
+  const current = traffic
+    .map((record) => withoutSessionCapability(withoutForkOnlyKeys(record), "systemPrompt"))
+    .filter((record) => !isEmptyToolCallUpdate(updateOf(record)));
   const violations: string[] = [];
   const state = new Map<string, Map<string, string>>();
   const summaryChunks = new Map<string, string>();
