@@ -12239,6 +12239,106 @@ describe("stop reason propagation", () => {
     );
   });
 
+  it("shows an autonomous usage limit once as an error notice for clients on the notice contract", async () => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await agent.initialize({
+      protocolVersion: 1,
+      clientCapabilities: { session: { notices: {} } },
+    });
+    const limitText = "You've hit your session limit · resets 2:50pm (Europe/Belgrade)";
+    let releaseAutonomous!: () => void;
+    const autonomousGate = new Promise<void>((resolve) => {
+      releaseAutonomous = resolve;
+    });
+    const input = new Pushable<any>();
+    function autonomousLimitCycle(taskId: string) {
+      const limit = createAssistantError("rate_limit", limitText);
+      limit.message.model = "<synthetic>";
+      return [
+        {
+          type: "user",
+          parent_tool_use_id: null,
+          uuid: randomUUID(),
+          session_id: "test-session",
+          isReplay: true,
+          origin: { kind: "task-notification" },
+          message: {
+            role: "user",
+            content: `<task-notification>\n<task-id>${taskId}</task-id>\n<status>completed</status>\n</task-notification>`,
+          },
+        },
+        limit,
+        {
+          ...createResultMessage({
+            subtype: "success",
+            stop_reason: "stop_sequence",
+            is_error: true,
+            result: limitText,
+          }),
+          origin: { kind: "task-notification" },
+        },
+      ];
+    }
+    let finished!: () => void;
+    const generatorDone = new Promise<void>((resolve) => {
+      finished = resolve;
+    });
+    async function* messageGenerator() {
+      const iter = input[Symbol.asyncIterator]();
+      const { value: userMessage, done } = await iter.next();
+      if (!done && userMessage) {
+        yield {
+          type: "user",
+          message: userMessage.message,
+          parent_tool_use_id: null,
+          uuid: userMessage.uuid,
+          session_id: "test-session",
+          isReplay: true,
+        };
+      }
+      yield createResultMessage({ subtype: "success", stop_reason: "end_turn", is_error: false });
+      await autonomousGate;
+      yield* autonomousLimitCycle("bg1");
+      yield* autonomousLimitCycle("bg2");
+      yield* autonomousLimitCycle("bg3");
+      finished();
+      await new Promise<void>(() => {});
+    }
+    agent.sessions["test-session"] = mockSessionState({
+      query: wrapQuery(messageGenerator()),
+      input,
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+    releaseAutonomous();
+    await generatorDone;
+
+    await vi.waitFor(() =>
+      expect(updates.filter(({ update }) => update.sessionUpdate === "notice")).toHaveLength(1),
+    );
+    expect(updates.find(({ update }) => update.sessionUpdate === "notice")?.update).toEqual({
+      sessionUpdate: "notice",
+      severity: "error",
+      title: limitText,
+    });
+    expect(
+      updates.some(
+        ({ update }) =>
+          update.sessionUpdate === "agent_message_chunk" &&
+          update.content.type === "text" &&
+          update.content.text.includes("session limit"),
+      ),
+    ).toBe(false);
+  });
+
   it("tells the client about a usage limit hit after an autonomous turn compacted", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(

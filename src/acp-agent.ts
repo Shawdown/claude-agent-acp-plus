@@ -272,6 +272,7 @@ import {
   MAX_NOTICE_TITLE_LENGTH,
   normalizeNoticeText,
   noticeOrTranscriptUpdate,
+  noticeUpdate,
   sentenceCase,
   splitNoticeText,
 } from "./session-notices.js";
@@ -1572,6 +1573,7 @@ export type Session = {
    *  turn already active or queued when the autonomous result lands) does
    *  the replayed turn stay silent rather than risk a duplicate. */
   emittedAssistantText: boolean;
+  autonomousFailureNoticeTitle?: string;
   /** The most recent `session_state_changed` state the consumer processed.
    *  Read by cancel() to decide whether the interrupt will produce a
    *  trailing idle worth pre-counting: interrupting a RUNNING cycle yields
@@ -8548,6 +8550,7 @@ export class ClaudeAcpAgent {
             // and the result emits no usage_update, keeping the client's value.
             if (message.type === "assistant" && message.parent_tool_use_id === null) {
               if (message.message.model !== "<synthetic>") {
+                session.autonomousFailureNoticeTitle = undefined;
                 lastAssistantUsage = snapshotFromUsage(message.message.usage);
                 lastAssistantTotalUsage = totalTokens(lastAssistantUsage);
                 session.contextUsedTokens = lastAssistantTotalUsage;
@@ -8677,6 +8680,25 @@ export class ClaudeAcpAgent {
               (message.error || isSyntheticUsageLimitMessage(message.message)) &&
               supportsAirSessionFailures(this.clientCapabilities)
             ) {
+              break;
+            }
+
+            if (
+              message.type === "assistant" &&
+              message.parent_tool_use_id === null &&
+              (message.error || isSyntheticUsageLimitMessage(message.message)) &&
+              supportsNotices &&
+              !session.activeTurn &&
+              !firstUnsettledQueuedTurn()
+            ) {
+              const title = assistantMessageText(message.message)?.trim();
+              if (title && title !== session.autonomousFailureNoticeTitle) {
+                session.autonomousFailureNoticeTitle = title;
+                await sendUpdate({
+                  sessionId: params.sessionId,
+                  update: noticeUpdate({ severity: "error", title }),
+                });
+              }
               break;
             }
 
