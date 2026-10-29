@@ -1401,6 +1401,84 @@ describe("createSession options merging", () => {
       expect(getSessionMessages).toHaveBeenCalledWith("resumed-model-probe");
     });
 
+    it("session/load reports the transcript's context occupancy against the refined window", async () => {
+      const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+      const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-acp-occupancy-"));
+      process.env.CLAUDE_CONFIG_DIR = configDir;
+      try {
+        const projectDir = path.join(configDir, "projects", "project");
+        fs.mkdirSync(projectDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(projectDir, "occupancy-probe.jsonl"),
+          [
+            {
+              type: "user",
+              uuid: "user-uuid",
+              timestamp: "2026-10-29T10:00:00.000Z",
+              message: { role: "user", content: "hi" },
+            },
+            {
+              type: "assistant",
+              uuid: "assistant-uuid",
+              timestamp: "2026-10-29T10:00:05.000Z",
+              message: {
+                id: "message",
+                role: "assistant",
+                model: "claude-sonnet-4-6",
+                content: [{ type: "text", text: "ok" }],
+                usage: {
+                  input_tokens: 5,
+                  output_tokens: 795,
+                  cache_read_input_tokens: 137000,
+                  cache_creation_input_tokens: 0,
+                },
+              },
+            },
+          ]
+            .map((line) => JSON.stringify(line))
+            .join("\n") + "\n",
+        );
+        let answerContextUsage!: () => void;
+        const contextUsageGate = new Promise<void>((resolve) => (answerContextUsage = resolve));
+        contextUsageResult = async () => {
+          await contextUsageGate;
+          return { rawMaxTokens: 1000000 };
+        };
+        const updates: SessionNotification[] = [];
+        const loadingAgent = new ClaudeAcpAgent({
+          ...createMockClient(),
+          sessionUpdate: async (notification: SessionNotification) => {
+            updates.push(notification);
+          },
+        } as AcpClient);
+
+        await loadingAgent.loadSession({
+          sessionId: "occupancy-probe",
+          cwd: process.cwd(),
+          mcpServers: [],
+        });
+        answerContextUsage();
+
+        const usageUpdates = () =>
+          updates
+            .map((notification) => notification.update)
+            .filter((update) => update.sessionUpdate === "usage_update");
+        await vi.waitFor(() =>
+          expect(usageUpdates()).toContainEqual(
+            expect.objectContaining({ used: 137800, size: 1000000 }),
+          ),
+        );
+        expect(usageUpdates().some((update) => update.used === 0)).toBe(false);
+      } finally {
+        if (originalClaudeConfigDir !== undefined) {
+          process.env.CLAUDE_CONFIG_DIR = originalClaudeConfigDir;
+        } else {
+          delete process.env.CLAUDE_CONFIG_DIR;
+        }
+        fs.rmSync(configDir, { recursive: true, force: true });
+      }
+    });
+
     it("resume remains best-effort when the transcript hint cannot be read", async () => {
       sessionMessagesResult = async () => {
         throw new Error("unreadable transcript");

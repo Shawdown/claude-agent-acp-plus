@@ -11229,8 +11229,24 @@ export class ClaudeAcpAgent {
         (usage) => {
           if (!stillCurrent() || session.contextWindowAuthoritative) return;
           if (!(usage.rawMaxTokens > 0)) return;
+          const changed = session.contextWindowSize !== usage.rawMaxTokens;
           session.contextWindowSize = usage.rawMaxTokens;
           session.contextWindowAuthoritative = true;
+          // A resumed session already showed its occupancy against the
+          // guessed window (e.g. "137k / 200k" for a 1m model), and nothing
+          // else re-sends the size until the next result.
+          if (changed && session.contextUsedTokens !== undefined) {
+            this.client
+              .sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "usage_update",
+                  used: session.contextUsedTokens,
+                  size: session.contextWindowSize,
+                },
+              })
+              .catch((error) => this.logger.error(`Failed to send the context window: ${error}`));
+          }
         },
         (error) => {
           if (stillCurrent()) this.logger.error("Failed to read the context window:", error);
@@ -12264,12 +12280,14 @@ export class ClaudeAcpAgent {
     let resumedModelHint = creationOpts.resumedModelHint;
     let resumedPermissionMode: string | undefined;
     let resumedPromptCache: PromptCacheRecord | undefined;
+    let resumedContextUsedTokens: number | undefined;
     if (creationOpts.resume !== undefined) {
       const withModel = !Object.prototype.hasOwnProperty.call(creationOpts, "resumedModelHint");
       const tail = await readResumedTail(creationOpts.resume, this.logger, withModel);
       if (withModel) resumedModelHint = tail.model;
       resumedPermissionMode = tail.permissionMode;
       resumedPromptCache = tail.promptCache;
+      resumedContextUsedTokens = tail.contextUsedTokens;
       timing.phase("resume-transcript");
     }
 
@@ -12542,6 +12560,7 @@ export class ClaudeAcpAgent {
         cancelled: false,
         resumedFromHistory: creationOpts.resume !== undefined,
         promptCache: resumedPromptCache,
+        contextUsedTokens: resumedContextUsedTokens,
         cwd: params.cwd,
         sessionFingerprint: computeSessionFingerprint(params),
         creationParams: params,

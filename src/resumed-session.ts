@@ -74,6 +74,8 @@ export type ResumedTail = {
   /** The last permission mode of the main thread. See {@link TailScan}. */
   permissionMode?: string;
   promptCache?: PromptCacheRecord;
+  /** The context occupancy of the last real response, unless a compaction followed it. */
+  contextUsedTokens?: number;
 };
 
 export type PromptCacheRecord = {
@@ -85,6 +87,7 @@ export type PromptCacheRecord = {
 
 export type PromptCacheUsage = {
   input_tokens?: number | null;
+  output_tokens?: number | null;
   cache_read_input_tokens?: number | null;
   cache_creation_input_tokens?: number | null;
   cache_creation?: {
@@ -263,6 +266,8 @@ class TailScan {
   finish(): void {
     const promptCache = this.cache.record();
     if (promptCache) this.tail.promptCache = promptCache;
+    const contextUsedTokens = this.cache.contextUsedTokens();
+    if (contextUsedTokens !== undefined) this.tail.contextUsedTokens = contextUsedTokens;
   }
 
   private visitForModel(record: (marker: string) => TranscriptRecord | undefined): void {
@@ -305,6 +310,7 @@ class CacheScan {
   private anchorDone = false;
   private ttlDone = false;
   private ttlSeconds: number | undefined;
+  private lastFrameTokens: number | undefined;
 
   visit(entry: TranscriptRecord): void {
     const at = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
@@ -323,6 +329,11 @@ class CacheScan {
     if (!this.lastFrameSeen) {
       this.lastFrameSeen = true;
       this.messageId = messageId;
+      this.lastFrameTokens =
+        (usage?.input_tokens ?? 0) +
+        (usage?.output_tokens ?? 0) +
+        (usage?.cache_read_input_tokens ?? 0) +
+        (usage?.cache_creation_input_tokens ?? 0);
     } else if (!this.anchorDone && (messageId === undefined || messageId !== this.messageId)) {
       this.anchorDone = true;
     }
@@ -339,6 +350,11 @@ class CacheScan {
       }
     }
     this.done = this.anchorDone && this.ttlDone;
+  }
+
+  /** A compaction after the last frame dropped the history that frame measured. */
+  contextUsedTokens(): number | undefined {
+    return this.compactedAt === undefined ? this.lastFrameTokens : undefined;
   }
 
   record(): PromptCacheRecord | undefined {

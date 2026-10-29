@@ -358,6 +358,30 @@ describe("readResumedTail", () => {
         anchorAt: Date.parse(at("10:59:00")),
         ttlSeconds: 3600,
       },
+      contextUsedTokens: 45,
     });
+  });
+
+  it("reads the context occupancy of the last real response", async () => {
+    await transcript("occupancy", [
+      request("10:59:00"),
+      response("11:00:00", { ...read1h, output_tokens: 300 }, "first"),
+      request("11:01:00"),
+      response("11:02:00", { ...read1h, cache_creation_input_tokens: 200, output_tokens: 50 }),
+      { ...record("<synthetic>"), timestamp: at("11:05:00") },
+    ]);
+
+    expect((await readResumedTail("occupancy")).contextUsedTokens).toBe(1255);
+  });
+
+  it("reads no context occupancy when a compaction follows the last response", async () => {
+    await transcript("occupancy-compacted", [
+      request("10:00:00"),
+      response("10:01:00", read1h),
+      { type: "system", subtype: "compact_boundary", timestamp: at("10:05:00") },
+      request("10:05:01", { isCompactSummary: true }),
+    ]);
+
+    expect((await readResumedTail("occupancy-compacted")).contextUsedTokens).toBeUndefined();
   });
 });
