@@ -2,8 +2,7 @@ Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the
 
 ## What's new in this release
 
-- Usage limits and other errors from turns the agent starts on its own (background task notifications, scheduled wakeups) are sent once as an error notice, which Zed shows as a red error box, instead of as repeated assistant text.
-- Reopening a thread reports the context usage from its transcript against the model's real context window, instead of `0 / 200k`.
+- Editing a message after switching the model keeps the model you picked. Before, the rewound conversation came back on the model of the transcript's last reply while Zed's picker still showed the new one.
 
 ## Install
 

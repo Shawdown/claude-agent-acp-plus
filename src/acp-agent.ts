@@ -4349,6 +4349,18 @@ export class ClaudeAcpAgent {
     const fresh = this.sessions[sessionId];
     if (!fresh || fresh === session) return;
     if (session.addedDirectories?.length) fresh.addedDirectories = session.addedDirectories;
+    // A rewind resumes the transcript, which records the model of its last
+    // reply: an edit after switching Opus 5.5 to Opus 4.8 would come back on
+    // Opus 5.5. Put the session back on the model the user picked.
+    const pickedModel = session.models.currentModelId;
+    if (fresh.models.currentModelId !== pickedModel) {
+      try {
+        await fresh.query.setModel(pickedModel);
+        await this.updateConfigOption(sessionId, MODEL_CONFIG_ID, pickedModel);
+      } catch (error) {
+        this.logger.error("Failed to restore the model after restarting the conversation:", error);
+      }
+    }
     if (fresh.fastModeEnabled !== session.fastModeEnabled) {
       await this.applyFastMode(fresh, session.fastModeEnabled).catch((error) =>
         this.logger.error("Failed to restore Fast mode after restarting the conversation:", error),

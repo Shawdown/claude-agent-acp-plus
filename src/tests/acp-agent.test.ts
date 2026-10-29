@@ -28718,3 +28718,62 @@ describe("run in background", () => {
     ).resolves.toEqual({ outcome: "failed" });
   });
 });
+
+describe("restarting a conversation", () => {
+  type RestartHost = {
+    createSession(params: unknown, options: unknown): Promise<unknown>;
+    updateConfigOption(sessionId: string, configId: string, value: string): Promise<void>;
+    restartSessionQuery(
+      sessionId: string,
+      session: unknown,
+      options: { resume?: string; resumeSessionAt?: string },
+    ): Promise<void>;
+  };
+
+  function restartWithTranscriptModel(transcriptModel: string) {
+    const agent = new ClaudeAcpAgent({ sessionUpdate: async () => {} } as unknown as AcpClient, {
+      log: () => {},
+      error: () => {},
+    });
+    const host = agent as unknown as RestartHost;
+    const old = mockSessionState({
+      input: new Pushable(),
+      query: { close: vi.fn() },
+      models: { currentModelId: "claude-opus-4-8", availableModels: [] },
+    });
+    agent.sessions.s1 = old;
+    const setModel = vi.fn(async () => {});
+    const fresh = mockSessionState({
+      models: { currentModelId: transcriptModel, availableModels: [] },
+    });
+    fresh.query = { ...fresh.query, setModel };
+    vi.spyOn(host, "createSession").mockImplementation(async () => {
+      agent.sessions.s1 = fresh;
+      return fresh;
+    });
+    const updateConfigOption = vi
+      .spyOn(host, "updateConfigOption")
+      .mockImplementation(async () => {});
+    return { host, old, setModel, updateConfigOption };
+  }
+
+  it("puts a rewound session back on the model picked after the transcript's last reply", async () => {
+    const { host, old, setModel, updateConfigOption } =
+      restartWithTranscriptModel("claude-opus-5-5");
+
+    await host.restartSessionQuery("s1", old, { resume: "s1", resumeSessionAt: "msg-1" });
+
+    expect(setModel).toHaveBeenCalledWith("claude-opus-4-8");
+    expect(updateConfigOption).toHaveBeenCalledWith("s1", "model", "claude-opus-4-8");
+  });
+
+  it("leaves the model alone when the restart already runs the picked one", async () => {
+    const { host, old, setModel, updateConfigOption } =
+      restartWithTranscriptModel("claude-opus-4-8");
+
+    await host.restartSessionQuery("s1", old, { resume: "s1", resumeSessionAt: "msg-1" });
+
+    expect(setModel).not.toHaveBeenCalled();
+    expect(updateConfigOption).not.toHaveBeenCalled();
+  });
+});
