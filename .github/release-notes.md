@@ -1,5 +1,10 @@
 Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the conversation and session commands of the terminal app (`/clear`, `/rewind`, `/branch`, `/fork`, `/export`, `/diff`, `/add-dir`, `/cd`, `/memory`, `/skills`, `/tasks`, `/status`, `/btw`, `/subtask`). The package is attached below as a `.tgz` file.
 
+## What's new in this release
+
+- Usage limits and other errors from turns the agent starts on its own (background task notifications, scheduled wakeups) are sent once as an error notice, which Zed shows as a red error box, instead of as repeated assistant text.
+- Reopening a thread reports the context usage from its transcript against the model's real context window, instead of `0 / 200k`.
+
 ## Install
 
 Requires Node.js 22 or newer and the GitHub CLI (`gh`) signed in to an account that can read this private repo.
