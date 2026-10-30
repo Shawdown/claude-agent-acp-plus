@@ -8728,6 +8728,8 @@ export class ClaudeAcpAgent {
               message.type === "assistant" &&
               message.parent_tool_use_id === null &&
               message.message.model === "<synthetic>" &&
+              !message.error &&
+              !isSyntheticUsageLimitMessage(message.message) &&
               compaction.hasDeliveredOutput
             ) {
               break;

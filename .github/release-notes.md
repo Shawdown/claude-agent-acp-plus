@@ -3,6 +3,7 @@ Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the
 ## What's new in this release
 
 - Hitting a usage limit during your own turn shows only the error, not the same text again as a reply.
+- A usage limit hit while Claude was working on its own (for example after a background task finished) is shown as an error even if the conversation was compacted earlier in that work. Before, nothing appeared until you sent another message.
 - A plan limit that Claude Code reports as hit shows as 100% in the usage tooltip right away, instead of the slightly lower figure the usage endpoint can still return.
 
 ## Install
