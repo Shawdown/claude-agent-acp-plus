@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { SDKControlGetUsageResponse } from "@anthropic-ai/claude-agent-sdk";
-import { planUsageFromResponse } from "../usage-markdown.js";
+import { planUsageFromResponse, withRejectedLimit } from "../usage-markdown.js";
 
 const response = (
   rateLimits: SDKControlGetUsageResponse["rate_limits"],
@@ -69,5 +69,29 @@ describe("planUsageFromResponse", () => {
       ),
     ).toBeNull();
     expect(planUsageFromResponse(response({} as never))).toBeNull();
+  });
+});
+
+describe("withRejectedLimit", () => {
+  const planUsage = {
+    subscriptionType: "team",
+    limits: [
+      { label: "Session limit", utilization: 99, resetsAt: null },
+      { label: "Weekly · all models", utilization: 90, resetsAt: null },
+      { label: "Weekly · Opus 5.5", utilization: 40, resetsAt: null },
+    ],
+  };
+
+  it("shows the rejected limit as full", () => {
+    expect(
+      withRejectedLimit(planUsage, "five_hour").limits.map((limit) => limit.utilization),
+    ).toEqual([100, 90, 40]);
+    expect(
+      withRejectedLimit(planUsage, "seven_day_opus").limits.map((limit) => limit.utilization),
+    ).toEqual([99, 90, 100]);
+  });
+
+  it("leaves the limits alone for a limit it does not list", () => {
+    expect(withRejectedLimit(planUsage, "overage")).toEqual(planUsage);
   });
 });

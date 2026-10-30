@@ -12339,6 +12339,116 @@ describe("stop reason propagation", () => {
     ).toBe(false);
   });
 
+  it("does not repeat a usage limit as a reply when the turn fails with it on the notice contract", async () => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await agent.initialize({
+      protocolVersion: 1,
+      clientCapabilities: { session: { notices: {} } },
+    });
+    const limitText = "You've hit your session limit · resets 3pm (Europe/Belgrade)";
+    const limit = createAssistantError("rate_limit", limitText);
+    limit.message.model = "<synthetic>";
+    injectGeneratorSession(agent, (input) => {
+      async function* messages() {
+        const user = await input[Symbol.asyncIterator]().next();
+        yield userEcho(user.value);
+        yield limit;
+        yield createResultMessage({
+          subtype: "success",
+          stop_reason: "stop_sequence",
+          is_error: true,
+          result: limitText,
+        });
+      }
+      return messages();
+    });
+
+    const error = await agent
+      .prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hello?" }] })
+      .then(
+        () => null,
+        (rejection) => rejection,
+      );
+
+    expect((error as { data: unknown }).data).toEqual({ errorKind: "rate_limit" });
+    expect((error as { message: string }).message).toContain(limitText);
+    expect(
+      updates.some(
+        ({ update }) =>
+          update.sessionUpdate === "agent_message_chunk" &&
+          update.content.type === "text" &&
+          update.content.text.includes("session limit"),
+      ),
+    ).toBe(false);
+  });
+
+  it("shows a rejected plan limit as full", async () => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    injectGeneratorSession(agent, (input) => {
+      async function* messages() {
+        const user = await input[Symbol.asyncIterator]().next();
+        yield userEcho(user.value);
+        yield {
+          type: "rate_limit_event",
+          rate_limit_info: { status: "rejected", rateLimitType: "five_hour", utilization: 0.99 },
+          uuid: randomUUID(),
+          session_id: "test-session",
+        };
+        yield successfulResultMessage();
+      }
+      return messages();
+    });
+    agent.sessions["test-session"].planUsageFetchedAt = Date.now();
+    agent.sessions["test-session"].query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET =
+      vi.fn(async () => ({
+        session: {
+          total_cost_usd: 0,
+          total_api_duration_ms: 0,
+          total_duration_ms: 0,
+          model_usage: {},
+        },
+        subscription_type: "team",
+        rate_limits_available: true,
+        rate_limits: {
+          five_hour: { utilization: 99, resets_at: null },
+          seven_day: { utilization: 90, resets_at: null },
+        },
+        behaviors: null,
+      })) as any;
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+
+    await vi.waitFor(() =>
+      expect(
+        updates
+          .map(({ update }) => (update as any)._meta?.["claudeCodePlus/planUsage"])
+          .find(Boolean),
+      ).toEqual({
+        subscriptionType: "team",
+        limits: [
+          { label: "Session limit", utilization: 100, resetsAt: null },
+          { label: "Weekly · all models", utilization: 90, resetsAt: null },
+        ],
+      }),
+    );
+  });
+
   it("tells the client about a usage limit hit after an autonomous turn compacted", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(

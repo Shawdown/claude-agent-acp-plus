@@ -225,6 +225,24 @@ export type PlanUsage = {
   limits: PlanUsageLimit[];
 };
 
+const REJECTED_LIMIT_LABEL_PREFIXES: Record<string, string> = {
+  five_hour: "Session limit",
+  seven_day: "Weekly · all models",
+  seven_day_opus: "Weekly · Opus",
+  seven_day_sonnet: "Weekly · Sonnet",
+};
+
+export function withRejectedLimit(planUsage: PlanUsage, rateLimitType: string): PlanUsage {
+  const prefix = REJECTED_LIMIT_LABEL_PREFIXES[rateLimitType];
+  if (!prefix) return planUsage;
+  return {
+    ...planUsage,
+    limits: planUsage.limits.map((limit) =>
+      limit.label.startsWith(prefix) ? { ...limit, utilization: 100 } : limit,
+    ),
+  };
+}
+
 export function planUsageFromResponse(usage: SDKControlGetUsageResponse): PlanUsage | null {
   if (!usage.rate_limits_available || !usage.rate_limits) return null;
   const limits: PlanUsageLimit[] = [];

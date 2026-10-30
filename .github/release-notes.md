@@ -2,7 +2,8 @@ Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the
 
 ## What's new in this release
 
-- Background tasks are reported to Zed. Each tool call that runs a command or subagent in the background carries the task's status, run time and summary, a reply Claude starts on its own after a task finishes names that task, and Zed can stop a task or read its output (the last 8 KiB).
+- Hitting a usage limit during your own turn shows only the error, not the same text again as a reply.
+- A plan limit that Claude Code reports as hit shows as 100% in the usage tooltip right away, instead of the slightly lower figure the usage endpoint can still return.
 
 ## Install
 

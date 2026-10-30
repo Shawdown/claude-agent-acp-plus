@@ -352,6 +352,7 @@ import {
   parseUsageResponse,
   planUsageFromResponse,
   type PlanUsage,
+  withRejectedLimit,
 } from "./usage-markdown.js";
 
 export { DEFAULT_AGENT_ID } from "./session-config-ids.js";
@@ -1353,6 +1354,9 @@ export type Session = {
   contextWindowSize: number;
   contextUsedTokens?: number;
   planUsageFetchedAt?: number;
+  /** The plan limit the CLI last reported as rejected. The usage endpoint can
+   *  still report it just under 100% while requests are refused. */
+  rejectedRateLimitType?: string;
   promptCacheRequestAt?: number;
   promptCache?: PromptCacheRecord;
   /** Whether `contextWindowSize` came from an authoritative source (the
@@ -4275,9 +4279,11 @@ export class ClaudeAcpAgent {
       size: number;
       _meta?: Record<string, unknown> | null;
     },
+    options: { force?: boolean } = {},
   ): void {
     const now = Date.now();
     if (
+      !options.force &&
       session.planUsageFetchedAt !== undefined &&
       now - session.planUsageFetchedAt < PLAN_USAGE_MIN_INTERVAL_MS
     ) {
@@ -4287,11 +4293,17 @@ export class ClaudeAcpAgent {
     fetchPlanUsage(session.query, this.logger)
       .then(async (planUsage) => {
         if (!planUsage) return;
+        const rejectedRateLimitType = session.rejectedRateLimitType;
         await this.client.sessionUpdate({
           sessionId,
           update: {
             ...update,
-            _meta: { ...(update._meta ?? {}), "claudeCodePlus/planUsage": planUsage },
+            _meta: {
+              ...(update._meta ?? {}),
+              "claudeCodePlus/planUsage": rejectedRateLimitType
+                ? withRejectedLimit(planUsage, rejectedRateLimitType)
+                : planUsage,
+            },
           },
         });
       })
@@ -8733,6 +8745,7 @@ export class ClaudeAcpAgent {
             if (message.type === "assistant" && message.parent_tool_use_id === null) {
               if (message.message.model !== "<synthetic>") {
                 session.autonomousFailureNoticeTitle = undefined;
+                session.rejectedRateLimitType = undefined;
                 lastAssistantUsage = snapshotFromUsage(message.message.usage);
                 lastAssistantTotalUsage = totalTokens(lastAssistantUsage);
                 session.contextUsedTokens = lastAssistantTotalUsage;
@@ -8868,10 +8881,19 @@ export class ClaudeAcpAgent {
             if (
               message.type === "assistant" &&
               message.parent_tool_use_id === null &&
+              message.message.model === "<synthetic>" &&
               (message.error || isSyntheticUsageLimitMessage(message.message)) &&
               supportsNotices &&
-              !session.activeTurn &&
-              !firstUnsettledQueuedTurn()
+              (session.activeTurn || firstUnsettledQueuedTurn())
+            ) {
+              break;
+            }
+
+            if (
+              message.type === "assistant" &&
+              message.parent_tool_use_id === null &&
+              (message.error || isSyntheticUsageLimitMessage(message.message)) &&
+              supportsNotices
             ) {
               const title = assistantMessageText(message.message)?.trim();
               if (title && title !== session.autonomousFailureNoticeTitle) {
@@ -9085,6 +9107,22 @@ export class ClaudeAcpAgent {
             break;
           }
           case "rate_limit_event": {
+            const rateLimitInfo = message.rate_limit_info;
+            const rejected =
+              rateLimitInfo.status === "rejected" && rateLimitInfo.rateLimitType !== undefined;
+            if (rejected || session.rejectedRateLimitType !== undefined) {
+              session.rejectedRateLimitType = rejected ? rateLimitInfo.rateLimitType : undefined;
+              this.publishPlanUsage(
+                session,
+                params.sessionId,
+                attachUsageModel({
+                  sessionUpdate: "usage_update",
+                  used: lastAssistantTotalUsage ?? session.contextUsedTokens ?? 0,
+                  size: session.contextWindowSize,
+                }),
+                { force: true },
+              );
+            }
             if (lastAssistantTotalUsage !== null) {
               await sendUpdate({
                 sessionId: params.sessionId,
