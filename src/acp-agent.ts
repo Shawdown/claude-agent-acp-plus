@@ -10294,6 +10294,15 @@ export class ClaudeAcpAgent {
         return;
       }
 
+      if (
+        clientSupportsNotices(this.clientCapabilities) &&
+        message.type === "assistant" &&
+        message.parent_tool_use_id === null &&
+        isSyntheticUsageLimitMessage(message.message)
+      ) {
+        return;
+      }
+
       // @ts-expect-error - untyped in SDK but we handle all of these
       let content: unknown = message.message.content;
       const parentToolUseId = parentToolUseIdOf(message);

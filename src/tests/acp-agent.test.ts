@@ -3258,6 +3258,43 @@ describe("usage-limit failure replay", () => {
     expect(JSON.stringify(updates)).not.toContain("sessionFailure");
   });
 
+  it("does not replay a usage limit as a reply for clients on the notice contract", async () => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) => updates.push(update),
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await initializeClient(agent, { session: { notices: {} } });
+    agent.sessions.s1 = mockSessionState();
+    vi.mocked(getSessionMessages).mockResolvedValueOnce([
+      {
+        type: "user",
+        uuid: "u1",
+        session_id: "s1",
+        parent_tool_use_id: null,
+        parent_agent_id: null,
+        message: { role: "user", content: [{ type: "text", text: "continue" }] },
+      },
+      usageLimitMessage,
+      { ...usageLimitMessage, uuid: "usage-limit-message-2" },
+    ] as Awaited<ReturnType<typeof getSessionMessages>>);
+    await (
+      agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
+    ).replaySessionHistory("s1");
+
+    expect(
+      updates.some(
+        (update) =>
+          update.update.sessionUpdate === "user_message_chunk" &&
+          update.update.content.type === "text" &&
+          update.update.content.text.includes("continue"),
+      ),
+    ).toBe(true);
+    expect(JSON.stringify(updates)).not.toContain("individual spend limit");
+  });
+
   it("clears the replayed failure after a successful follow-up", async () => {
     const { agent, updates } = await replay([usageLimitMessage]);
     const session = agent.sessions.s1;
