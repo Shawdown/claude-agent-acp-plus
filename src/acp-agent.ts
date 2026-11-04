@@ -212,6 +212,7 @@ import {
   hasPromptTokens,
   promptCacheTtlSeconds,
   readResumedTail,
+  readTranscriptTimestamps,
   usedPromptCache,
   type PromptCacheRecord,
   type PromptCacheUsage,
@@ -749,6 +750,7 @@ const BACKGROUND_TASKS_DISABLED = "Background tasks are disabled in this session
 const FOREGROUND_TASK_TYPES = new Set(["local_bash", "local_agent"]);
 const BACKGROUNDABLE_TOOLS = new Set(["Bash", "PowerShell", "Agent", "Task"]);
 const PLUS_META_KEY = "claudeCodePlus";
+const MESSAGE_TIMESTAMP_META_KEY = "claudeCodePlus/timestamp";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type TruncateRequest = { sessionId: string; clientUserMessageId: string };
@@ -5194,7 +5196,12 @@ export class ClaudeAcpAgent {
       };
     };
     const sendUpdate = async (incoming: AcpSessionNotification) => {
-      const notification = withBackgroundTaskReply(incoming);
+      const notification = withMessageTimestamp(
+        withBackgroundTaskReply(incoming),
+        clientSupportsMessageTimestamps(this.clientCapabilities)
+          ? new Date().toISOString()
+          : undefined,
+      );
       const { update } = notification;
       const claudeMeta = update._meta?.claudeCode as
         { parentToolUseId?: string | null; toolName?: string } | undefined;
@@ -9992,7 +9999,12 @@ export class ClaudeAcpAgent {
   ): Promise<void> {
     const replayStartedAt = performance.now();
     const toolUseCache: ToolUseCache = {};
-    const messages = resumedMessages ?? (await getSessionMessages(sessionId));
+    const [messages, recordTimestamps] = await Promise.all([
+      resumedMessages ?? getSessionMessages(sessionId),
+      clientSupportsMessageTimestamps(this.clientCapabilities)
+        ? readTranscriptTimestamps(sessionId, this.logger)
+        : new Map<string, string>(),
+    ]);
     const historyLoadedAt = performance.now();
     this.logger.log(
       `[session/replay] sessionId=${sessionId} phase=read durationMs=${Math.round(historyLoadedAt - replayStartedAt)} messages=${messages.length}`,
@@ -10412,7 +10424,12 @@ export class ClaudeAcpAgent {
         ) {
           continue;
         }
-        await this.client.sessionUpdate({ ...notification, sessionId: replayTargetSessionId });
+        await this.client.sessionUpdate(
+          withMessageTimestamp(
+            { ...notification, sessionId: replayTargetSessionId },
+            message.uuid ? recordTimestamps.get(message.uuid) : undefined,
+          ),
+        );
       }
 
       // The history of each subagent is in its own transcript. The replay
@@ -14038,6 +14055,32 @@ function applyMessageId(
   ) {
     update.messageId = messageId;
   }
+}
+
+function clientSupportsMessageTimestamps(capabilities?: ClientCapabilities | null): boolean {
+  const plus = capabilities?._meta?.[PLUS_META_KEY] as { messageTimestamps?: unknown } | undefined;
+  return plus?.messageTimestamps === true;
+}
+
+/** Adds the time of a message to its chunk updates. A time already there is kept. */
+function withMessageTimestamp(
+  notification: AcpSessionNotification,
+  timestamp: string | undefined,
+): AcpSessionNotification {
+  const { update } = notification;
+  if (
+    !timestamp ||
+    (update.sessionUpdate !== "agent_message_chunk" &&
+      update.sessionUpdate !== "user_message_chunk" &&
+      update.sessionUpdate !== "agent_thought_chunk") ||
+    update._meta?.[MESSAGE_TIMESTAMP_META_KEY] !== undefined
+  ) {
+    return notification;
+  }
+  return {
+    ...notification,
+    update: { ...update, _meta: { ...update._meta, [MESSAGE_TIMESTAMP_META_KEY]: timestamp } },
+  };
 }
 
 /** Built-in tools that drive the task list (headless/SDK sessions use these

@@ -3295,6 +3295,86 @@ describe("usage-limit failure replay", () => {
     expect(JSON.stringify(updates)).not.toContain("individual spend limit");
   });
 
+  it("replays each message with the time its transcript record has", async () => {
+    const configDir = await mkdtemp(path.join(os.tmpdir(), "message-timestamps-"));
+    const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    try {
+      await mkdir(path.join(configDir, "projects", "project"), { recursive: true });
+      await writeFile(
+        path.join(configDir, "projects", "project", "s1.jsonl"),
+        [
+          { type: "user", uuid: "u1", timestamp: "2026-11-01T09:15:00.000Z" },
+          { type: "assistant", uuid: "a1", timestamp: "2026-11-01T09:16:30.000Z" },
+        ]
+          .map((record) => JSON.stringify(record))
+          .join("\n") + "\n",
+      );
+      const updates: SessionNotification[] = [];
+      const agent = new ClaudeAcpAgent(
+        {
+          sessionUpdate: async (update: SessionNotification) => updates.push(update),
+        } as unknown as AcpClient,
+        { log: () => {}, error: () => {} },
+      );
+      await initializeClient(agent, { _meta: { claudeCodePlus: { messageTimestamps: true } } });
+      agent.sessions.s1 = mockSessionState();
+      vi.mocked(getSessionMessages).mockResolvedValueOnce([
+        {
+          type: "user",
+          uuid: "u1",
+          session_id: "s1",
+          parent_tool_use_id: null,
+          parent_agent_id: null,
+          message: { role: "user", content: [{ type: "text", text: "hello" }] },
+        },
+        {
+          type: "assistant",
+          uuid: "a1",
+          session_id: "s1",
+          parent_tool_use_id: null,
+          parent_agent_id: null,
+          message: {
+            id: "msg-a1",
+            role: "assistant",
+            content: [{ type: "text", text: "hi" }],
+          },
+        },
+        {
+          type: "assistant",
+          uuid: "a2",
+          session_id: "s1",
+          parent_tool_use_id: null,
+          parent_agent_id: null,
+          message: {
+            id: "msg-a2",
+            role: "assistant",
+            content: [{ type: "text", text: "unrecorded" }],
+          },
+        },
+      ] as Awaited<ReturnType<typeof getSessionMessages>>);
+      await (
+        agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
+      ).replaySessionHistory("s1");
+
+      const timestampOf = (text: string) =>
+        updates.find(
+          ({ update }) =>
+            (update.sessionUpdate === "user_message_chunk" ||
+              update.sessionUpdate === "agent_message_chunk") &&
+            update.content.type === "text" &&
+            update.content.text === text,
+        )?.update._meta?.["claudeCodePlus/timestamp"];
+      expect(timestampOf("hello")).toBe("2026-11-01T09:15:00.000Z");
+      expect(timestampOf("hi")).toBe("2026-11-01T09:16:30.000Z");
+      expect(timestampOf("unrecorded")).toBeUndefined();
+    } finally {
+      if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+      await rm(configDir, { recursive: true, force: true });
+    }
+  });
+
   it("clears the replayed failure after a successful follow-up", async () => {
     const { agent, updates } = await replay([usageLimitMessage]);
     const session = agent.sessions.s1;
@@ -12689,6 +12769,67 @@ describe("stop reason propagation", () => {
       }),
     );
   });
+
+  it.each([
+    { capabilities: { _meta: { claudeCodePlus: { messageTimestamps: true } } }, stamped: true },
+    { capabilities: {}, stamped: false },
+  ])(
+    "stamps live message chunks with their time only for clients that ask (stamped: $stamped)",
+    async ({ capabilities, stamped }) => {
+      const updates: SessionNotification[] = [];
+      const agent = new ClaudeAcpAgent(
+        {
+          sessionUpdate: async (update: SessionNotification) => {
+            updates.push(update);
+          },
+        } as unknown as AcpClient,
+        { log: () => {}, error: () => {} },
+      );
+      await agent.initialize({ protocolVersion: 1, clientCapabilities: capabilities });
+      const input = new Pushable<any>();
+      async function* messageGenerator() {
+        const iter = input[Symbol.asyncIterator]();
+        const { value: userMessage, done } = await iter.next();
+        if (!done && userMessage) {
+          yield {
+            type: "user",
+            message: userMessage.message,
+            parent_tool_use_id: null,
+            uuid: userMessage.uuid,
+            session_id: "test-session",
+            isReplay: true,
+          };
+        }
+        yield { ...createAssistantError(undefined, "Hello there."), error: undefined };
+        yield createResultMessage({ subtype: "success", stop_reason: "end_turn", is_error: false });
+      }
+      agent.sessions["test-session"] = mockSessionState({
+        query: wrapQuery(messageGenerator()),
+        input,
+      });
+
+      const before = Date.now();
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] });
+      const after = Date.now();
+
+      const reply = updates.find(
+        ({ update }) =>
+          update.sessionUpdate === "agent_message_chunk" &&
+          update.content.type === "text" &&
+          update.content.text === "Hello there.",
+      );
+      expect(reply).toBeDefined();
+      const timestamp = reply?.update._meta?.["claudeCodePlus/timestamp"];
+      if (stamped) {
+        expect(typeof timestamp).toBe("string");
+        const at = Date.parse(timestamp as string);
+        expect(at).toBeGreaterThanOrEqual(before);
+        expect(at).toBeLessThanOrEqual(after);
+      } else {
+        expect(timestamp).toBeUndefined();
+      }
+    },
+  );
 
   it("omits errorKind data when no SDKAssistantMessage.error was observed", async () => {
     const agent = createMockAgent();

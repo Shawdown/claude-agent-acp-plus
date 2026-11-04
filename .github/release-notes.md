@@ -2,7 +2,7 @@ Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the
 
 ## What's new in this release
 
-- Usage limit errors no longer come back as regular replies when Zed reloads a thread. They are shown once as an error notice when they happen and are left out of the reloaded conversation.
+- Each message and reply now carries the time it was sent, for Zed Claude Code Plus to show on hover (Zed Claude Code Plus 1.26.2-plus.5+). Reloaded threads take the times from the session transcript. Other clients see no change.
 
 ## Install
 

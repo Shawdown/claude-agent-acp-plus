@@ -1,5 +1,7 @@
 import { getSessionMessages, type SessionMessage } from "@anthropic-ai/claude-agent-sdk";
+import { createReadStream } from "node:fs";
 import { access, open, readdir } from "node:fs/promises";
+import readline from "node:readline";
 import path from "node:path";
 import { claudeConfigDir } from "./paths.js";
 import { SessionTiming } from "./session-timing.js";
@@ -175,6 +177,38 @@ export async function findTranscript(sessionId: string): Promise<string | undefi
     }
   }
   return undefined;
+}
+
+/** The `timestamp` of each record of a session transcript, by record `uuid`. */
+export async function readTranscriptTimestamps(
+  sessionId: string,
+  logger?: ResumeLogger,
+): Promise<Map<string, string>> {
+  const timestamps = new Map<string, string>();
+  try {
+    const filePath = await findTranscript(sessionId);
+    if (!filePath) return timestamps;
+    const stream = createReadStream(filePath, { encoding: "utf8" });
+    try {
+      for await (const line of readline.createInterface({ input: stream, crlfDelay: Infinity })) {
+        if (!line.includes('"timestamp"')) continue;
+        let record: { uuid?: unknown; timestamp?: unknown };
+        try {
+          record = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (typeof record.uuid === "string" && typeof record.timestamp === "string") {
+          timestamps.set(record.uuid, record.timestamp);
+        }
+      }
+    } finally {
+      stream.destroy();
+    }
+  } catch (error) {
+    logger?.error(`Failed to read the record times of session ${sessionId}:`, error);
+  }
+  return timestamps;
 }
 
 /** The last real assistant record and the last permission mode of the main
