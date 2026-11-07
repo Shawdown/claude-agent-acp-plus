@@ -47,6 +47,8 @@ export type BackgroundTaskOutputResponse = { output: string; truncated: boolean 
 
 const OUTPUT_TAIL_BYTES = 8 * 1024;
 
+export const PROCESS_ENDED_SUMMARY = "Ended with the Claude Code process that ran it.";
+
 type TaskStart = {
   taskId: string;
   toolCallId: string;
@@ -150,6 +152,23 @@ export class BackgroundTaskDisplay {
         const update = this.taskEnded(state.taskId, "ended", { turnRunning });
         if (update) ended.push(update);
       }
+    }
+    return ended;
+  }
+
+  /** The Claude Code process of the session is gone, as after a rewind or a
+   *  session restart. Its running tasks can no longer report their end or be
+   *  stopped, and the next process does not know them. */
+  processEnded(): BackgroundTaskState[] {
+    const ended: BackgroundTaskState[] = [];
+    for (const state of this.tasks.values()) {
+      if (state.status !== "running") continue;
+      const update = this.taskEnded(state.taskId, "ended", {
+        summary: PROCESS_ENDED_SUMMARY,
+        // No reply of this process follows, so none names the task.
+        turnRunning: true,
+      });
+      if (update) ended.push(update);
     }
     return ended;
   }

@@ -29215,11 +29215,13 @@ describe("run in background", () => {
 
   it("stops a running background task and marks it stopped by the client", async () => {
     const { agent, updates } = recordingSetup(async function* (input) {
-      const { value: prompt } = await input[Symbol.asyncIterator]().next();
+      const iterator = input[Symbol.asyncIterator]();
+      const { value: prompt } = await iterator.next();
       yield userEcho(prompt);
       yield toolUse("toolu_bash", "Bash");
       yield taskStarted("task-1", "toolu_bash", { is_backgrounded: true });
       yield result();
+      await iterator.next();
     });
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
     const session = agent.sessions["test-session"]!;
@@ -29238,6 +29240,66 @@ describe("run in background", () => {
       session.backgroundTaskDisplay?.taskEnded("task-1", "failed", { turnRunning: false }),
     ).toMatchObject({ status: "stopped", stoppedByClient: true });
     expect(backgroundTasks(updates)).toHaveLength(1);
+  });
+
+  it("ends the running tasks when Claude Code's stream ends", async () => {
+    const { agent, updates } = recordingSetup(async function* (input) {
+      const { value: prompt } = await input[Symbol.asyncIterator]().next();
+      yield userEcho(prompt);
+      yield toolUse("toolu_bash", "Bash");
+      yield taskStarted("task-1", "toolu_bash", { is_backgrounded: true });
+      yield result();
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+    await vi.waitFor(() =>
+      expect(backgroundTasks(updates)).toEqual([
+        expect.objectContaining({ taskId: "task-1", status: "running" }),
+        expect.objectContaining({ taskId: "task-1", status: "ended" }),
+      ]),
+    );
+    await expect(
+      agent.stopBackgroundTask({ sessionId: "test-session", taskId: "task-1" }),
+    ).resolves.toEqual({ stopped: false });
+  });
+
+  it("ends the running tasks before a rewind restarts Claude Code", async () => {
+    const { agent, updates } = recordingSetup(async function* (input) {
+      const iterator = input[Symbol.asyncIterator]();
+      const { value: prompt } = await iterator.next();
+      yield userEcho(prompt);
+      yield toolUse("toolu_bash", "Bash");
+      yield taskStarted("task-1", "toolu_bash", { is_backgrounded: true });
+      yield result();
+      await iterator.next();
+    });
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+    const old = agent.sessions["test-session"]!;
+    const host = agent as unknown as {
+      createSession(params: unknown, options: unknown): Promise<unknown>;
+      restartSessionQuery(sessionId: string, session: unknown, options: unknown): Promise<void>;
+    };
+    let tasksAtRestart: Record<string, unknown>[] = [];
+    vi.spyOn(host, "createSession").mockImplementation(async () => {
+      tasksAtRestart = backgroundTasks(updates);
+      const fresh = mockSessionState({ models: old.models });
+      agent.sessions["test-session"] = fresh;
+      return fresh;
+    });
+
+    await host.restartSessionQuery("test-session", old, { resumeSessionAt: "msg-1" });
+
+    expect(tasksAtRestart).toEqual([
+      expect.objectContaining({ taskId: "task-1", status: "running" }),
+      expect.objectContaining({
+        taskId: "task-1",
+        toolCallId: "toolu_bash",
+        status: "ended",
+        summary: "Ended with the Claude Code process that ran it.",
+      }),
+    ]);
+    expect(backgroundTasks(updates)).toHaveLength(2);
   });
 
   it("reads a task's output through Claude Code", async () => {

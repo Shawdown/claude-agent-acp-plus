@@ -1567,6 +1567,9 @@ export type Session = {
   /** Background tasks as a client without AIR async tasks is told about them,
    *  on their tool calls (see `BACKGROUND_TASK_META_KEY`). */
   backgroundTaskDisplay?: BackgroundTaskDisplay;
+  /** The consumer's way to tell the client that the running background tasks
+   *  ended with the session's query (see `BackgroundTaskDisplay.processEnded`). */
+  endBackgroundTasks?: () => Promise<void>;
   /** The consumer's compaction lifecycle, exposed so the PostCompact hook can
    *  hand it the retained summary. */
   contextCompaction?: ContextCompactionLifecycle;
@@ -4375,6 +4378,9 @@ export class ClaudeAcpAgent {
     options: { resume?: string; resumeSessionAt?: string },
   ): Promise<void> {
     const params = { ...restartParams(session), cwd: session.cwd };
+    // Before the rewind answers: the client then drops the tool calls after
+    // the edited message, and an update to a dropped one would add it back.
+    await session.endBackgroundTasks?.();
     this.closeQueryStream(session);
     try {
       await this.createSession(params, {
@@ -5814,6 +5820,18 @@ export class ClaudeAcpAgent {
         },
       });
     };
+    if (taskDisplay) {
+      session.endBackgroundTasks = async () => {
+        for (const state of taskDisplay.processEnded()) {
+          await publishBackgroundTask(state).catch((error) =>
+            this.logger.error(
+              `Failed to publish the end of background task ${state.taskId}:`,
+              error,
+            ),
+          );
+        }
+      };
+    }
 
     const publishForegroundCall = async (toolCallId: string, foreground: boolean) => {
       const parentToolUseId = session.toolCallParents?.get(toolCallId);
@@ -9783,6 +9801,8 @@ export class ClaudeAcpAgent {
       return;
     }
     session.queryClosed = true;
+    // The background tasks go with the query's process.
+    void session.endBackgroundTasks?.();
     // Its list row now shows what the registry and the transcript tell.
     for (const [sessionId, candidate] of Object.entries(this.sessions)) {
       if (candidate === session) this.sessionIndex.onOwnSessionChanged(sessionId);
