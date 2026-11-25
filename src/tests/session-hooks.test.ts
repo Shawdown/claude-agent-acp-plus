@@ -13,10 +13,6 @@ import type { NewSessionRequest } from "@agentclientprotocol/sdk/unstable";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClaudeAcpAgent, type AcpClient } from "../acp-agent.js";
 
-// These tests claim a spare process started by the real `prewarm`, which
-// setup-no-network.ts disables for every other test file.
-vi.unmock("@anthropic-ai/claude-agent-sdk");
-
 function sse(type: string, data: object): string {
   return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 }

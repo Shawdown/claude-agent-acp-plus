@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 // Runs that exercise the real Claude CLI opt in with these variables.
@@ -28,8 +29,19 @@ export default defineConfig({
     },
   },
   resolve: {
-    alias: {
-      "@": "/src",
-    },
+    alias: [
+      { find: "@", replacement: "/src" },
+      // Keeps the spare session's `prewarm` off the stand-in CLI.
+      ...(usesRealCli
+        ? []
+        : [
+            {
+              find: /^@anthropic-ai\/claude-agent-sdk$/,
+              replacement: fileURLToPath(
+                new URL("src/tests/claude-agent-sdk-shim.mjs", import.meta.url),
+              ),
+            },
+          ]),
+    ],
   },
 });
