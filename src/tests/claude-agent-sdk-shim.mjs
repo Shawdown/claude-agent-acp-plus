@@ -7,6 +7,7 @@
 // `importActual` would hand back the real `prewarm`. An alias reaches them all.
 // A test that unsets CLAUDE_CODE_EXECUTABLE runs the real CLI and gets the
 // real `prewarm`; test files that mock `prewarm` still replace this one.
+import process from "node:process";
 import { prewarm as realPrewarm } from "../../node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs";
 
 export * from "../../node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs";
