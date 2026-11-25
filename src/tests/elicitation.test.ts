@@ -60,6 +60,19 @@ describe("mcpElicitationToCreateRequest", () => {
     });
   });
 
+  it("adds an empty properties map when the MCP schema has none", () => {
+    const request: ElicitationRequest = {
+      serverName: "server",
+      message: "Confirm?",
+      mode: "form",
+      requestedSchema: { type: "object" },
+    };
+
+    const result = mcpElicitationToCreateRequest(request, SESSION_ID);
+
+    expect(result).toMatchObject({ requestedSchema: { type: "object", properties: {} } });
+  });
+
   it("maps a url-mode request and preserves the elicitation id", () => {
     const request: ElicitationRequest = {
       serverName: "server",
@@ -117,6 +130,31 @@ describe("createElicitationResponseToElicitResult", () => {
       action: "accept",
       content: {},
     });
+  });
+
+  it("forwards content values that only v2 allows, such as an object", () => {
+    // ACP v2 lets an elicitation value be any JSON value. The MCP server checks
+    // the content against its own schema, so none of it is dropped here.
+    const content = {
+      name: "Ada",
+      address: { city: "London" },
+      tags: ["a", 1, null],
+    };
+    const response = { action: "accept", content } as unknown as CreateElicitationResponse;
+    expect(createElicitationResponseToElicitResult(response)).toEqual({
+      action: "accept",
+      content,
+    });
+  });
+
+  it("maps accept content that is no JSON object to an empty object", () => {
+    for (const content of [null, "Ada", ["Ada"]]) {
+      const response = { action: "accept", content } as unknown as CreateElicitationResponse;
+      expect(createElicitationResponseToElicitResult(response)).toEqual({
+        action: "accept",
+        content: {},
+      });
+    }
   });
 
   it("maps decline and cancel", () => {
@@ -253,12 +291,13 @@ describe("askUserQuestionsToCreateRequest", () => {
       mkQuestion("Which?", [{ label: "A" }, { label: "B" }]),
       mkQuestion("What else?", [{ label: "C" }, { label: "D" }]),
     ];
-    const schema = (
-      askUserQuestionsToCreateRequest(questions, SESSION_ID, undefined, true) as Extract<
-        CreateElicitationRequest,
-        { mode: "form" }
-      >
-    ).requestedSchema;
+    const request = askUserQuestionsToCreateRequest(questions, SESSION_ID, undefined, true);
+    const schema = (request as Extract<CreateElicitationRequest, { mode: "form" }>).requestedSchema;
+    expect(request._meta).toEqual({
+      jetbrains: {
+        air: { version: 1, customAnswerFields: ["question_0_custom", "question_1_custom"] },
+      },
+    });
 
     // Each question gets its own "Other" box, not one shared form-level field.
     expect(schema.properties?.["question_0_custom"]).toMatchObject({
@@ -283,13 +322,11 @@ describe("askUserQuestionsToCreateRequest", () => {
     });
 
     // A client that is not AIR gets the field without the AIR marker.
-    const plain = (
-      askUserQuestionsToCreateRequest(questions, SESSION_ID, undefined) as Extract<
-        CreateElicitationRequest,
-        { mode: "form" }
-      >
-    ).requestedSchema;
-    expect(plain.properties?.["question_0_custom"]).not.toHaveProperty("_meta");
+    const plain = askUserQuestionsToCreateRequest(questions, SESSION_ID, undefined);
+    expect(plain).not.toHaveProperty("_meta");
+    const plainSchema = (plain as Extract<CreateElicitationRequest, { mode: "form" }>)
+      .requestedSchema;
+    expect(plainSchema.properties?.["question_0_custom"]).not.toHaveProperty("_meta");
   });
 
   it("builds an array property for multi-select questions and includes per-field question text", () => {
@@ -339,6 +376,28 @@ describe("applyAskElicitationResponse", () => {
         questions,
         metadata: { source: "test" },
         answers: { "Single?": "A", "Multi?": "X, Y" },
+      },
+    });
+  });
+
+  it("reads only string, number, and boolean picks from v2 content", () => {
+    // A v2 client may send an object or a mixed array. Such values are no
+    // option label, so they count as no pick instead of "[object Object]".
+    const response = {
+      action: "accept",
+      content: {
+        question_0: { label: "A" },
+        question_0_custom: { text: "ignored" },
+        question_1: ["X", { label: "Y" }, null, 2],
+      },
+    } as unknown as CreateElicitationResponse;
+
+    expect(applyAskElicitationResponse(response, toolInput, questions)).toEqual({
+      action: "answered",
+      updatedInput: {
+        questions,
+        metadata: { source: "test" },
+        answers: { "Multi?": "X, 2" },
       },
     });
   });
@@ -481,6 +540,45 @@ describe("applyAskElicitationResponse", () => {
     });
   });
 
+  it("marks every question dismissed on decline when reportUnanswered is set", () => {
+    const response = { action: "decline" } as CreateElicitationResponse;
+    expect(
+      applyAskElicitationResponse(response, toolInput, questions, { reportUnanswered: true }),
+    ).toEqual({
+      action: "answered",
+      updatedInput: {
+        questions,
+        metadata: { source: "test" },
+        answers: {},
+        annotations: {
+          "Single?": { unanswered: "dismissed" },
+          "Multi?": { unanswered: "dismissed" },
+        },
+      },
+    });
+  });
+
+  it("marks blank questions skipped on accept when reportUnanswered is set", () => {
+    const response = {
+      action: "accept",
+      content: { question_0: "A", question_0_custom: "note", question_1: [] },
+    } as CreateElicitationResponse;
+    expect(
+      applyAskElicitationResponse(response, toolInput, questions, { reportUnanswered: true }),
+    ).toEqual({
+      action: "answered",
+      updatedInput: {
+        questions,
+        metadata: { source: "test" },
+        answers: { "Single?": "A" },
+        annotations: {
+          "Single?": { notes: "note" },
+          "Multi?": { unanswered: "skipped" },
+        },
+      },
+    });
+  });
+
   it("returns cancel on cancel", () => {
     const response = { action: "cancel" } as CreateElicitationResponse;
     expect(applyAskElicitationResponse(response, toolInput, questions)).toEqual({
@@ -600,10 +698,12 @@ describe("refusalFallbackResultFromResponse", () => {
       { action: "accept", content: { choice: "cancelled" } },
       { action: "accept", content: {} },
       { action: "accept", content: { choice: "something-new" } },
+      { action: "accept", content: { choice: { value: "retry_fallback" } } },
+      { action: "accept", content: { choice: ["retry_fallback"] } },
       { action: "accept" },
       { action: "decline" },
       { action: "cancel" },
-    ] as CreateElicitationResponse[];
+    ] as unknown as CreateElicitationResponse[];
     for (const response of cases) {
       expect(refusalFallbackResultFromResponse(response)).toBe("cancelled");
     }

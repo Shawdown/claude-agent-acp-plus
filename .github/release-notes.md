@@ -2,7 +2,7 @@ Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the
 
 ## What's new in this release
 
-- Background tasks that were still running when Claude Code restarted (after editing an earlier message, `/clear`, `/rewind`, a settings change) or exited now show as ended in Zed's background tasks panel. Before, they stayed "running" and Stop failed with "The task was no longer running."
+- Based on upstream claude-agent-acp 0.112.0 (was 0.94.0), with Claude Agent SDK 0.3.331. Highlights: foreground Bash output streams as it runs, MCP servers that Claude Code refuses no longer stop the session from starting, readable MCP tool call titles, and Fast mode stays on after a model switch. See the [upstream changelog](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/CHANGELOG.md).
 
 ## Install
 

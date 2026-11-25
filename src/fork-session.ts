@@ -6,11 +6,17 @@ import {
 import {
   forkSession as forkClaudeSession,
   getSessionMessages,
-  importSessionToStore,
-  type SessionStore,
   type SessionStoreEntry,
 } from "@anthropic-ai/claude-agent-sdk";
 import { createHash } from "node:crypto";
+import { loadFullSessionHistory } from "./resumed-session.js";
+import { forkPointOf } from "./session-cursors.js";
+import {
+  cutAtRewindPoint,
+  loadRewindableHistory,
+  pendingRewindEnd,
+  withoutRewoundBranch,
+} from "./session-rewind.js";
 import { assistantMessageText } from "./session-failure-extension.js";
 import { SessionTiming } from "./session-timing.js";
 
@@ -67,22 +73,6 @@ function forkPointMessageIdCandidates(messageId: string): string[] {
   // Older AIR builds sent their visible segment id. Prefer the exact id before its ACP source id.
   const protocolMessageId = messageId.replace(/:segment:\d+$/, "");
   return protocolMessageId === messageId ? [messageId] : [messageId, protocolMessageId];
-}
-
-async function loadFullSessionHistory(
-  sessionId: string,
-  cwd: string,
-): Promise<SessionStoreEntry[]> {
-  // getSessionMessages returns only the active parentUuid chain. The import keeps inactive branches that AIR can still reference.
-  const entries: SessionStoreEntry[] = [];
-  const store: SessionStore = {
-    append: async (_key, batch) => {
-      entries.push(...batch);
-    },
-    load: async () => null,
-  };
-  await importSessionToStore(sessionId, store, { dir: cwd, includeSubagents: false });
-  return entries;
 }
 
 function assistantGroups(
@@ -179,14 +169,74 @@ function resolveFromFullHistory(
   return occurrenceMatches.length === 1 ? occurrenceMatches[0]?.uuid : undefined;
 }
 
+/**
+ * Whether `error` is the Claude SDK's report that `sessionId` has no
+ * transcript: `forkSession` and `importSessionToStore` throw
+ * `Error("Session <id> not found")`, and both throw
+ * `"Invalid sessionId: <id>"` for an id that is not a UUID.
+ */
+function isUnknownSessionError(error: unknown, sessionId: string): boolean {
+  if (!(error instanceof Error)) return false;
+  return (
+    error.message === `Session ${sessionId} not found` ||
+    error.message === `Invalid sessionId: ${sessionId}`
+  );
+}
+
+/**
+ * Copies the transcript of `params.sessionId` into a new session: all of it,
+ * or with a `cursorId` the history before that session cursor (see
+ * `session-cursors.ts`).
+ *
+ * Fails with invalid params (-32602) for a `cursorId` that is no cursor of
+ * the session's stored history. ACP forbids forking the whole session, or at
+ * another position, in its place.
+ */
 export async function forkSession(
   params: ForkSessionRequest,
   dependencies: ForkSessionDependencies,
 ): Promise<ForkSessionResponse> {
+  try {
+    return await forkTranscript(params, dependencies);
+  } catch (error) {
+    if (isUnknownSessionError(error, params.sessionId)) {
+      throw RequestError.sessionNotFound(params.sessionId);
+    }
+    throw error;
+  }
+}
+
+async function forkTranscript(
+  params: ForkSessionRequest,
+  dependencies: ForkSessionDependencies,
+): Promise<ForkSessionResponse> {
   const timing = new SessionTiming(dependencies.logger, "fork", params.sessionId);
+  if (params.cursorId != null) {
+    // The history as a replay reads it, which announces the cursors: cut at a
+    // pending rewind, so a cursor of a dropped turn is no cursor.
+    const { visible: history } = await loadRewindableHistory(params.sessionId);
+    const upToMessageId = forkPointOf(params.cursorId, history);
+    timing.phase("cursor", ` resolution=${upToMessageId ? "found" : "missing"}`);
+    if (upToMessageId === undefined) {
+      throw RequestError.invalidParams(
+        { cursorId: params.cursorId },
+        `Session ${params.sessionId} has no cursor ${params.cursorId} that a fork can start at. Use a cursor that the session announced with the fork capability, or send the request without cursorId to fork the whole session.`,
+      );
+    }
+    const forked = await forkClaudeSession(params.sessionId, { upToMessageId });
+    timing.phase("sdk-fork");
+    return { sessionId: forked.sessionId };
+  }
   const point = forkPoint(params._meta);
+  // SDK `dir` scopes source lookup, not the fork's working directory. Search
+  // all projects: params.cwd can name a different workspace for the new session.
   if (!point) {
-    const forked = await forkClaudeSession(params.sessionId, { dir: params.cwd });
+    // A pending rewind ends the conversation at its point, not at the newest leaf.
+    const rewoundEnd = await pendingRewindEnd(params.sessionId);
+    const forked = await forkClaudeSession(
+      params.sessionId,
+      ...(rewoundEnd ? [{ upToMessageId: rewoundEnd }] : []),
+    );
     timing.phase("sdk-fork", " resolution=latest");
     return { sessionId: forked.sessionId };
   }
@@ -197,7 +247,7 @@ export async function forkSession(
     .find(Boolean);
   const history = liveUuid
     ? undefined
-    : await getSessionMessages(params.sessionId, { dir: params.cwd });
+    : await cutAtRewindPoint(params.sessionId, await getSessionMessages(params.sessionId));
   timing.phase("active-history", ` resolution=${liveUuid ? "live" : "pending"}`);
   const messageUuid =
     liveUuid ??
@@ -210,10 +260,14 @@ export async function forkSession(
             .find((message) => dependencies.messageIdForGrouping(message) === candidateId)?.uuid,
       )
       .find(Boolean);
+  // getSessionMessages returns only the active parentUuid chain. The full history keeps inactive branches that AIR can still reference.
   const fullHistoryUuid = messageUuid
     ? undefined
     : resolveFromFullHistory(
-        await loadFullSessionHistory(params.sessionId, params.cwd),
+        await withoutRewoundBranch(
+          params.sessionId,
+          await loadFullSessionHistory(params.sessionId),
+        ),
         candidateIds,
         point,
         dependencies.messageIdForGrouping,
@@ -231,7 +285,6 @@ export async function forkSession(
   }
 
   const forked = await forkClaudeSession(params.sessionId, {
-    dir: params.cwd,
     upToMessageId: messageUuid ?? fullHistoryUuid,
   });
   timing.phase("sdk-fork");

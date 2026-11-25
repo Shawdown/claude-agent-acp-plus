@@ -7,7 +7,11 @@ import {
   listGatewayModels,
   selectBedrockRegion,
 } from "../gateway-models.js";
-import { getAvailableModels, narrowToGatewayModels } from "../session-model.js";
+import {
+  buildModelConfigOption,
+  getAvailableModels,
+  narrowToGatewayModels,
+} from "../session-model.js";
 
 const logger = { log: vi.fn(), error: vi.fn() };
 
@@ -316,17 +320,25 @@ describe("narrowToGatewayModels", () => {
     expect(narrowed.map((m) => m.value)).toEqual(["sonnet", "sonnet[1m]"]);
   });
 
-  it("leaves no model when the listing matches none", () => {
-    expect(narrowToGatewayModels(MODELS, ["gpt-5", "gemini-3-pro"])).toEqual([]);
-    expect(narrowToGatewayModels(MODELS, [])).toEqual([]);
-    expect(narrowToGatewayModels(MODELS, ["anthropic/openai/gpt-5"])).toEqual([]);
-    // A default row without resolvedModel is not a match on its own.
-    expect(
-      narrowToGatewayModels(
-        [{ value: "default", displayName: "Default", description: "" }, ...MODELS.slice(1)],
-        ["gpt-5"],
-      ),
-    ).toEqual([]);
+  it.each([
+    { listing: ["gpt-5", "gemini-3-pro"] },
+    { listing: [] },
+    { listing: ["anthropic/openai/gpt-5"] },
+  ])("rejects a listing $listing that matches none of the resolved models", ({ listing }) => {
+    expect(() => narrowToGatewayModels(MODELS, listing)).toThrow(
+      "The selected provider offers no compatible Claude models. Choose a different provider and try again.",
+    );
+  });
+
+  it.each([
+    { name: "empty", models: [] },
+    { name: "alias-only", models: MODELS.map(({ resolvedModel: _, ...model }) => model) },
+    {
+      name: "mixed",
+      models: [{ value: "default", displayName: "Default", description: "" }, ...MODELS.slice(1)],
+    },
+  ])("leaves no model when a $name catalog has no match", ({ models }) => {
+    expect(narrowToGatewayModels(models, ["gpt-5"])).toEqual([]);
   });
 });
 
@@ -391,6 +403,13 @@ describe("getAvailableModels under a gateway listing", () => {
 
     expect(state.currentModelId).toBe("claude-opus-5");
     expect(setModel).not.toHaveBeenCalled();
+    // The model option lists the resumed model so its currentValue is selectable.
+    const option = buildModelConfigOption(state, LISTED, false);
+    expect(option.currentValue).toBe("claude-opus-5");
+    expect(
+      option.type === "select" &&
+        option.options.map((entry) => ("value" in entry ? entry.value : entry.group)),
+    ).toEqual([...state.availableModels.map((model) => model.modelId), "claude-opus-5"]);
   });
 
   it("reports the SDK default when a PreModelSwitch hook vetoes the switch", async () => {
