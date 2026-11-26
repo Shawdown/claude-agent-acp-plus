@@ -5325,10 +5325,11 @@ describe("request validation", () => {
     a.sessions["test-session"] = mockSessionState({ query: { supportedCommands } }, a) as any;
     const commands = await a.availableCommands("test-session");
     // The fork's own commands follow.
-    expect(commands.slice(0, 3).map((command) => [command.name, command.description])).toEqual([
+    expect(commands.slice(0, 4).map((command) => [command.name, command.description])).toEqual([
       ["review", "first"],
       ["compact", "Compact the conversation"],
       ["mcp", expect.any(String)],
+      ["plugin", expect.any(String)],
     ]);
     expect(commands.filter((command) => command.name === "review")).toHaveLength(1);
     expect(commands.some((command) => command.name === "my command")).toBe(false);
@@ -15605,7 +15606,7 @@ describe("terminal slash command filtering", () => {
     const updates = sessionUpdate.mock.calls.map((c: any[]) => (c[0] as { update: any }).update);
     const commandsUpdate = updates.find((u) => u.sessionUpdate === "available_commands_update");
     expect(commandsUpdate).toBeDefined();
-    // `mcp` is the adapter's own entry, advertised after the CLI's commands.
+    // `mcp` and `plugin` are the adapter's own entries, advertised after the CLI's commands.
     expect(commandsUpdate.availableCommands.map((c: { name: string }) => c.name)).toEqual([
       "compact",
       "mcp",

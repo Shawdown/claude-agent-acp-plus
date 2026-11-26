@@ -9,7 +9,7 @@ import {
   userPromptsFromMessages,
   type ExtraCommandContext,
 } from "../extra-commands.js";
-import type { CliRunner } from "../plugin-command.js";
+import type { CliRunner } from "../cli-runner.js";
 
 function gitRunner(results: Record<string, { code?: number; stdout?: string }>): CliRunner {
   return async (args) => {

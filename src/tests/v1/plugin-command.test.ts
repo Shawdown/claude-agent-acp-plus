@@ -1,250 +1,415 @@
-import { describe, it, expect, vi } from "vitest";
-import type { AcpClient } from "../../acp-client.js";
-import { parsePluginCommand, runPluginCommand, type CliRunner } from "../../plugin-command.js";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ClaudeAcpAgent } from "../../v1/acp-agent.js";
+import type { AcpClient } from "../../acp-client.js";
+import type { PluginCommandDeps, PluginCommandResult } from "../../plugin-command.js";
 import { mockSessionState } from "./session-doubles.js";
 
+const runner = vi.hoisted(() => ({ run: vi.fn() }));
+
+vi.mock("../../plugin-command.js", async () => ({
+  ...(await vi.importActual<typeof import("../../plugin-command.js")>("../../plugin-command.js")),
+  runPluginCommand: runner.run,
+}));
+
+/** A stream that stays open, like the real one: a consumer that reaches its end
+ *  closes the session. */
 async function* openStream(): AsyncGenerator<never> {
   await new Promise<never>(() => {});
   yield* [];
 }
 
-const reloadResponse = (count: number) => ({
-  commands: [],
-  agents: [],
-  plugins: Array.from({ length: count }, (_, i) => ({ name: `p${i}`, path: `/p${i}` })),
-  mcpServers: [],
-  error_count: 0,
+const reply = (message: string): PluginCommandResult => ({
+  ok: false,
+  operation: "install",
+  message,
 });
 
-function runner(results: Record<string, { code?: number; stdout?: string; stderr?: string }>) {
-  const calls: string[][] = [];
-  const run: CliRunner = async (args) => {
-    calls.push(args);
-    const key = Object.keys(results).find((prefix) => args.join(" ").startsWith(prefix));
-    const result = key ? results[key] : { code: 1, stderr: "unexpected" };
-    return { code: result.code ?? 0, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
-  };
-  return { run, calls };
+function createAgent(
+  query: Record<string, unknown> = {},
+  sessionOverrides: Record<string, any> = {},
+) {
+  const sessionUpdate = vi.fn(async () => {});
+  const client = { sessionUpdate } as unknown as AcpClient;
+  const agent = new ClaudeAcpAgent(client, { log: () => {}, error: () => {} });
+  const push = vi.fn();
+  agent.sessions["session-1"] = mockSessionState({
+    query: Object.assign(openStream(), { supportedCommands: async () => [] }, query),
+    input: { push },
+    ...sessionOverrides,
+  });
+  return { agent, sessionUpdate, push };
 }
 
-const options = (run: CliRunner, query?: { reloadPlugins: ReturnType<typeof vi.fn> }) => ({
-  run,
-  cwd: "/work",
-  query: query as never,
-  signal: new AbortController().signal,
-  logError: () => {},
+const prompt = (text: string) => ({
+  sessionId: "session-1",
+  prompt: [{ type: "text" as const, text }],
 });
 
-describe("parsePluginCommand", () => {
-  it("parses list forms and aliases", () => {
-    expect(parsePluginCommand("/plugin")).toEqual({ action: "list" });
-    expect(parsePluginCommand("/plugins")).toEqual({ action: "list" });
-    expect(parsePluginCommand("  /plugin list ")).toEqual({ action: "list" });
-  });
+const events = { inserted() {}, ended() {}, failed() {} };
 
-  it("ignores other commands and prose", () => {
-    expect(parsePluginCommand("/pluginator")).toBeNull();
-    expect(parsePluginCommand("please /plugin")).toBeNull();
-    expect(parsePluginCommand("/mcp")).toBeNull();
-  });
+/** A runner call that stays open until `finish`, and records its signal. */
+function pendingRun() {
+  let finish!: (result: PluginCommandResult) => void;
+  let signal!: AbortSignal;
+  runner.run.mockImplementation(
+    (_command: unknown, deps: PluginCommandDeps) =>
+      new Promise<PluginCommandResult>((resolve) => {
+        finish = resolve;
+        signal = deps.signal!;
+      }),
+  );
+  return { finish: (result: PluginCommandResult) => finish(result), signal: () => signal };
+}
 
-  it("parses mutating actions with arguments", () => {
-    expect(parsePluginCommand("/plugin i foo@bar --scope project")).toEqual({
-      action: "install",
-      args: ["foo@bar", "--scope", "project"],
-    });
-    expect(parsePluginCommand("/plugin remove foo")).toEqual({
-      action: "uninstall",
-      args: ["foo"],
-    });
-  });
+const messages = (sessionUpdate: ReturnType<typeof createAgent>["sessionUpdate"]) =>
+  (sessionUpdate.mock.calls as any[][]).map(([notification]) => notification.update);
 
-  it("requires a plugin name for mutating actions", () => {
-    expect(parsePluginCommand("/plugin install")).toMatchObject({ action: "invalid" });
-    expect(parsePluginCommand("/plugin install --scope user")).toMatchObject({
-      action: "invalid",
-    });
-  });
+/** A `supportedCommands` that stays open until `settle`. */
+function pendingDecision(offered: { name: string }[] = []) {
+  let settle!: () => void;
+  const gate = new Promise<void>((resolve) => (settle = resolve));
+  return { supportedCommands: async () => (await gate, offered), settle };
+}
 
-  it("parses marketplace subcommands and quoted arguments", () => {
-    expect(parsePluginCommand("/plugin marketplace")).toEqual({
-      action: "marketplace",
-      subcommand: "list",
-      args: [],
-    });
-    expect(parsePluginCommand('/plugin marketplace add "/some path/market"')).toEqual({
-      action: "marketplace",
-      subcommand: "add",
-      args: ["/some path/market"],
-    });
-    expect(parsePluginCommand("/plugin marketplace frob")).toMatchObject({ action: "invalid" });
-  });
+const steerFailures = (logged: { mock: { calls: unknown[][] } }) =>
+  logged.mock.calls.filter(([message]) => String(message).includes("steered new turn failed"));
 
-  it("parses available with a filter", () => {
-    expect(parsePluginCommand("/plugin available git hub")).toEqual({
-      action: "available",
-      filter: "git hub",
-    });
-  });
-
-  it("reports unknown actions", () => {
-    expect(parsePluginCommand("/plugin frobnicate")).toMatchObject({ action: "invalid" });
-  });
+beforeEach(() => {
+  runner.run.mockReset();
+  runner.run.mockResolvedValue(reply("INSTALLED"));
 });
 
-describe("runPluginCommand", () => {
-  it("lists installed plugins as a table", async () => {
-    const { run, calls } = runner({
-      "plugin list": {
-        stdout: JSON.stringify([
-          { id: "b@m", version: "1", scope: "user", enabled: false },
-          { id: "a@m", version: "2", scope: "project", enabled: true },
-        ]),
-      },
-    });
-    const outcome = await runPluginCommand({ action: "list" }, options(run));
-    expect(calls).toEqual([["plugin", "list", "--json"]]);
-    expect(outcome.markdown).toContain("Installed plugins (2)");
-    expect(outcome.markdown.indexOf("a@m")).toBeLessThan(outcome.markdown.indexOf("b@m"));
-    expect(outcome.markdown).toContain("| disabled |");
-  });
+describe("/plugin", () => {
+  it("runs the command itself and replies as an agent message", async () => {
+    const { agent, sessionUpdate, push } = createAgent();
 
-  it("says so when nothing is installed", async () => {
-    const { run } = runner({ "plugin list": { stdout: "[]" } });
-    const outcome = await runPluginCommand({ action: "list" }, options(run));
-    expect(outcome.markdown).toContain("No plugins installed");
-  });
-
-  it("lists available plugins that are not installed, filtered", async () => {
-    const { run } = runner({
-      "plugin list --json --available": {
-        stdout: JSON.stringify({
-          installed: [{ id: "git@m" }],
-          available: [
-            { pluginId: "git@m", description: "git" },
-            { pluginId: "github@m", description: "GitHub tools" },
-            { pluginId: "docs@m", description: "Docs" },
-          ],
-        }),
-      },
-    });
-    const outcome = await runPluginCommand({ action: "available", filter: "git" }, options(run));
-    expect(outcome.markdown).toContain("github@m");
-    expect(outcome.markdown).not.toContain("| git@m |");
-    expect(outcome.markdown).not.toContain("docs@m");
-  });
-
-  it("installs, then reloads plugins into the session", async () => {
-    const { run, calls } = runner({
-      "plugin install": {
-        stdout: JSON.stringify({ outcome: "ok", message: "Successfully installed plugin: x@m" }),
-      },
-    });
-    const reloadPlugins = vi.fn(async () => reloadResponse(3));
-    const outcome = await runPluginCommand(
-      { action: "install", args: ["x@m"] },
-      options(run, { reloadPlugins }),
-    );
-    expect(calls).toEqual([["plugin", "install", "x@m", "--json"]]);
-    expect(reloadPlugins).toHaveBeenCalledOnce();
-    expect(outcome.reloaded).toBe(true);
-    expect(outcome.markdown).toContain("Successfully installed plugin: x@m");
-    expect(outcome.markdown).toContain("3 loaded");
-  });
-
-  it("reports a failed action without reloading", async () => {
-    const { run } = runner({
-      "plugin enable": {
-        code: 1,
-        stdout: JSON.stringify({ outcome: "failed", message: 'Plugin "nope" not found' }),
-      },
-    });
-    const reloadPlugins = vi.fn(async () => reloadResponse(0));
-    const outcome = await runPluginCommand(
-      { action: "enable", args: ["nope"] },
-      options(run, { reloadPlugins }),
-    );
-    expect(reloadPlugins).not.toHaveBeenCalled();
-    expect(outcome.reloaded).toBe(false);
-    expect(outcome.markdown).toContain("**Failed:**");
-  });
-
-  it("asks for a terminal install when the marketplace declares a command", async () => {
-    const { run } = runner({
-      "plugin install": {
-        code: 1,
-        stdout: JSON.stringify({
-          outcome: "failed",
-          message: "Confirmation required",
-          shownCommand: { sha256: "abc" },
-        }),
-      },
-    });
-    const outcome = await runPluginCommand({ action: "install", args: ["x"] }, options(run));
-    expect(outcome.markdown).toContain("claude plugin install");
-  });
-
-  it("passes marketplace commands through and reloads after a change", async () => {
-    const { run, calls } = runner({
-      "plugin marketplace add": { stdout: "\u001b[32mAdded marketplace m\u001b[0m\n" },
-    });
-    const reloadPlugins = vi.fn(async () => reloadResponse(1));
-    const outcome = await runPluginCommand(
-      { action: "marketplace", subcommand: "add", args: ["owner/repo"] },
-      options(run, { reloadPlugins }),
-    );
-    expect(calls).toEqual([["plugin", "marketplace", "add", "owner/repo"]]);
-    expect(outcome.markdown).toContain("Added marketplace m");
-    expect(outcome.markdown).not.toContain("\u001b");
-    expect(reloadPlugins).toHaveBeenCalledOnce();
-  });
-
-  it("explains when the session cannot reload", async () => {
-    const { run } = runner({});
-    const outcome = await runPluginCommand({ action: "reload" }, options(run));
-    expect(outcome.reloaded).toBe(false);
-    expect(outcome.markdown).toContain("new thread");
-  });
-});
-
-describe("ClaudeAcpAgent /plugin and /rc", () => {
-  function createAgent(query: Record<string, unknown>) {
-    const sessionUpdate = vi.fn(async () => {});
-    const client = { sessionUpdate } as unknown as AcpClient;
-    const agent = new ClaudeAcpAgent(client, { log: () => {}, error: () => {} });
-    agent.sessions["session-1"] = mockSessionState({
-      query: Object.assign(openStream(), { supportedCommands: async () => [] }, query),
-    });
-    return { agent, sessionUpdate };
-  }
-
-  const prompt = (text: string) => ({
-    sessionId: "session-1",
-    prompt: [{ type: "text" as const, text }],
-  });
-
-  const updates = (sessionUpdate: ReturnType<typeof vi.fn>) =>
-    (sessionUpdate.mock.calls as any[][]).map((call) => call[0].update);
-
-  it("answers /plugin install without a model turn and refreshes commands", async () => {
-    const reloadPlugins = vi.fn(async () => reloadResponse(1));
-    const { agent, sessionUpdate } = createAgent({ reloadPlugins });
-    const { run, calls } = runner({
-      "plugin install": { stdout: JSON.stringify({ outcome: "ok", message: "Installed x" }) },
-    });
-    agent.pluginCliRunner = run;
-
-    const response = await agent.prompt(prompt("/plugin install x@m"));
+    const response = await agent.prompt(prompt("/plugin list"));
 
     expect(response.stopReason).toBe("end_turn");
-    expect(calls[0]).toEqual(["plugin", "install", "x@m", "--json"]);
-    const sent = updates(sessionUpdate);
-    expect(sent.some((u) => u.sessionUpdate === "agent_message_chunk")).toBe(true);
-    const commandsUpdate = sent.find((u) => u.sessionUpdate === "available_commands_update");
-    expect(commandsUpdate?.availableCommands.map((c: { name: string }) => c.name)).toContain(
-      "plugin",
+    expect(push).not.toHaveBeenCalled();
+    expect(runner.run).toHaveBeenCalledOnce();
+    expect(runner.run.mock.calls[0][0]).toMatchObject({ operation: "list" });
+    const [update] = messages(sessionUpdate);
+    expect(update.sessionUpdate).toBe("agent_message_chunk");
+    expect(update.content.text).toContain("INSTALLED");
+  });
+
+  it.each([
+    ["a turn runs", () => {}, { turnQueue: [{ settled: false }] }],
+    [
+      "foreground work runs that no turn owns",
+      (agent: ClaudeAcpAgent) => (agent as any).foregroundWork.set("session-1", {}),
+      {},
+    ],
+  ])("refuses the command while Claude is working: %s", async (_name, setUp, overrides) => {
+    const { agent, sessionUpdate } = createAgent({}, overrides);
+    setUp(agent);
+
+    await expect(agent.prompt(prompt("/plugin list"))).rejects.toThrow(
+      "/plugin can't run while Claude is working. Try again when the turn ends.",
     );
+
+    expect(runner.run).not.toHaveBeenCalled();
+    expect(sessionUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["Claude Code offers it", [{ name: "plugin", description: "", argumentHint: "" }], {}],
+    ["the session is remote", [], { creationParams: remoteParams() }],
+  ])("forwards the command to Claude Code when %s", async (_name, advertised, overrides) => {
+    const { agent, push } = createAgent({ supportedCommands: async () => advertised }, overrides);
+
+    await agent.startTurn(prompt("/plugin list"), events);
+
+    expect(runner.run).not.toHaveBeenCalled();
+    expect(push).toHaveBeenCalledOnce();
+  });
+
+  describe("while the command runs", () => {
+    it("refuses a second command and holds a following prompt until the reply is sent", async () => {
+      const run = pendingRun();
+      const { agent, sessionUpdate, push } = createAgent();
+
+      const command = agent.startTurn(prompt("/plugin install a@b"), events);
+      await vi.waitFor(() => expect(runner.run).toHaveBeenCalled());
+      await expect(agent.startTurn(prompt("/plugin list"), events)).rejects.toThrow(
+        "Another command is still running. Try again in a moment.",
+      );
+      const following = agent.startTurn(prompt("hello"), events);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(push).not.toHaveBeenCalled();
+
+      run.finish(reply("INSTALLED"));
+      await Promise.all([command, following]);
+
+      expect(runner.run).toHaveBeenCalledOnce();
+      expect(push).toHaveBeenCalledOnce();
+      expect(sessionUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+        push.mock.invocationCallOrder[0],
+      );
+    });
+
+    it("aborts on session/cancel, sends no reply and ends the prompt cancelled", async () => {
+      const run = pendingRun();
+      const { agent, sessionUpdate } = createAgent({ interrupt: vi.fn(async () => {}) });
+
+      const command = agent.prompt(prompt("/plugin install a@b"));
+      await vi.waitFor(() => expect(runner.run).toHaveBeenCalled());
+      await agent.cancel({ sessionId: "session-1" });
+      expect(run.signal().aborted).toBe(true);
+      run.finish(reply("INSTALLED"));
+
+      expect((await command).stopReason).toBe("cancelled");
+      expect(sessionUpdate).not.toHaveBeenCalled();
+      expect(agent.sessions["session-1"].adapterCommands?.busy).toBeFalsy();
+    });
+  });
+
+  describe("close while the command runs", () => {
+    it("ends the prompt cancelled before the close response", async () => {
+      // The child exits a macrotask after its signal aborts.
+      runner.run.mockImplementation(
+        (_command: unknown, deps: PluginCommandDeps) =>
+          new Promise<PluginCommandResult>((resolve) => {
+            deps.signal!.addEventListener("abort", () =>
+              setTimeout(() => resolve(reply("INSTALLED")), 20),
+            );
+          }),
+      );
+      const { agent } = createAgent(
+        { interrupt: vi.fn(async () => {}), close: vi.fn() },
+        { input: { push: vi.fn(), end: vi.fn() } },
+      );
+      const order: string[] = [];
+
+      const command = agent.prompt(prompt("/plugin install x")).then((response) => {
+        order.push(`prompt:${response.stopReason}`);
+      });
+      await vi.waitFor(() => expect(runner.run).toHaveBeenCalled());
+      await agent.closeSession({ sessionId: "session-1" }).then(() => order.push("close"));
+      await command;
+
+      expect(order).toEqual(["prompt:cancelled", "close"]);
+    });
+  });
+
+  describe("cancel or close before the command starts", () => {
+    /** `supportedCommands()` is the dispatch decision; `settle` releases it. */
+    it("ends the prompt cancelled without running the command after session/cancel", async () => {
+      const decision = pendingDecision();
+      const { agent, sessionUpdate } = createAgent({
+        supportedCommands: decision.supportedCommands,
+        interrupt: vi.fn(async () => {}),
+      });
+
+      const command = agent.prompt(prompt("/plugin install a@b"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await agent.cancel({ sessionId: "session-1" });
+      decision.settle();
+
+      expect((await command).stopReason).toBe("cancelled");
+      expect(runner.run).not.toHaveBeenCalled();
+      expect(
+        messages(sessionUpdate).filter((u) => u.sessionUpdate === "agent_message_chunk"),
+      ).toEqual([]);
+    });
+
+    it("rejects a steer cancelled during the lookup without running the command", async () => {
+      const decision = pendingDecision();
+      const push = vi.fn();
+      const { agent } = createAgent(
+        { supportedCommands: decision.supportedCommands, interrupt: vi.fn(async () => {}) },
+        { input: { push } },
+      );
+
+      const steered = agent.steer(prompt("/plugin install a@b"));
+      const outcome = expect(steered).rejects.toThrow(
+        "The command was cancelled before it started.",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await agent.cancel({ sessionId: "session-1" });
+      decision.settle();
+
+      await outcome;
+      expect(runner.run).not.toHaveBeenCalled();
+      expect(push).not.toHaveBeenCalled();
+    });
+
+    it("rejects a steer of a command that Claude Code serves when the query closed during the lookup", async () => {
+      const decision = pendingDecision([{ name: "plugin" }]);
+      const { agent, push } = createAgent({ supportedCommands: decision.supportedCommands });
+
+      const steered = agent.steer({
+        ...prompt("/plugin list"),
+        _meta: { steering: { idleBehavior: "promptRequired" } },
+      });
+      const outcome = expect(steered).rejects.toThrow("The Claude Agent session has ended");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      agent.sessions["session-1"].queryClosed = true;
+      decision.settle();
+
+      await outcome;
+      expect(push).not.toHaveBeenCalled();
+    });
+
+    it("does not run the command after session/close", async () => {
+      const decision = pendingDecision();
+      const { agent, sessionUpdate } = createAgent(
+        {
+          supportedCommands: decision.supportedCommands,
+          interrupt: vi.fn(async () => {}),
+          close: vi.fn(),
+        },
+        { input: { push: vi.fn(), end: vi.fn() } },
+      );
+
+      const command = agent.prompt(prompt("/plugin install a@b"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await agent.closeSession({ sessionId: "session-1" });
+      decision.settle();
+
+      expect((await command).stopReason).toBe("cancelled");
+      expect(runner.run).not.toHaveBeenCalled();
+      expect(sessionUpdate).not.toHaveBeenCalled();
+    });
+
+    it("rejects a steer and injects nothing after session/close", async () => {
+      const decision = pendingDecision();
+      const push = vi.fn();
+      const { agent } = createAgent(
+        {
+          supportedCommands: decision.supportedCommands,
+          interrupt: vi.fn(async () => {}),
+          close: vi.fn(),
+        },
+        { input: { push, end: vi.fn() } },
+      );
+
+      const steered = agent.steer(prompt("/plugin list"));
+      const outcome = expect(steered).rejects.toThrow();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await agent.closeSession({ sessionId: "session-1" });
+      decision.settle();
+
+      await outcome;
+      expect(push).not.toHaveBeenCalled();
+      expect(runner.run).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("steered while a turn runs", () => {
+    it("refuses /plugin instead of injecting it", async () => {
+      const { agent, push } = createAgent({}, { turnQueue: [{ settled: false }] });
+
+      await expect(agent.steer(prompt("/plugin list"))).rejects.toThrow(/while Claude is working/);
+
+      expect(push).not.toHaveBeenCalled();
+      expect(runner.run).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("steered while no turn runs", () => {
+    it("starts the command in steer's own section and holds a following prompt behind it", async () => {
+      const run = pendingRun();
+      const { agent, sessionUpdate, push } = createAgent();
+      const logged = vi.spyOn((agent as any).logger, "error");
+
+      const steered = await agent.steer(prompt("/plugin list"));
+      expect(steered).toEqual({ outcome: "startedNewTurn" });
+      expect(runner.run).toHaveBeenCalledOnce();
+      const following = agent.startTurn(prompt("hello"), events);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(push).not.toHaveBeenCalled();
+
+      run.finish(reply("INSTALLED"));
+      await following;
+
+      expect(runner.run).toHaveBeenCalledOnce();
+      expect(messages(sessionUpdate)[0].content.text).toContain("INSTALLED");
+      expect(sessionUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+        push.mock.invocationCallOrder[0],
+      );
+      expect(steerFailures(logged)).toEqual([]);
+    });
+
+    it("runs the command it reported as started when a turn is enqueued right after", async () => {
+      const run = pendingRun();
+      let asked = 0;
+      const { agent, sessionUpdate, push } = createAgent({
+        // Only a second ask, as a detached `prompt()` made, lets the turn in first.
+        supportedCommands: async () => {
+          if (asked++ > 0) await new Promise((resolve) => setTimeout(resolve, 20));
+          return [];
+        },
+      });
+      const logged = vi.spyOn((agent as any).logger, "error");
+
+      expect(await agent.steer(prompt("/plugin list"))).toEqual({ outcome: "startedNewTurn" });
+      (agent.sessions["session-1"] as any).turnQueue = [{ settled: false }];
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      run.finish(reply("INSTALLED"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(runner.run).toHaveBeenCalledOnce();
+      expect(messages(sessionUpdate)[0].content.text).toContain("INSTALLED");
+      expect(push).not.toHaveBeenCalled();
+      expect(steerFailures(logged)).toEqual([]);
+    });
+
+    it("rejects with the busy message when a turn is enqueued during the command lookup", async () => {
+      const decision = pendingDecision();
+      const { agent, push } = createAgent({ supportedCommands: decision.supportedCommands });
+      const logged = vi.spyOn((agent as any).logger, "error");
+
+      const steered = agent.steer(prompt("/plugin list"));
+      const outcome = expect(steered).rejects.toThrow(
+        "/plugin can't run while Claude is working. Try again when the turn ends.",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      (agent.sessions["session-1"] as any).turnQueue = [{ settled: false }];
+      decision.settle();
+
+      await outcome;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(runner.run).not.toHaveBeenCalled();
+      expect(push).not.toHaveBeenCalled();
+      expect(steerFailures(logged)).toEqual([]);
+    });
+
+    it("rejects instead of reporting a start when the session is being torn down", async () => {
+      const { agent, push } = createAgent({}, { tornDown: true });
+
+      await expect(agent.steer(prompt("/plugin list"))).rejects.toThrow(
+        "The Claude Agent session has ended. Please start a new session.",
+      );
+
+      expect(runner.run).not.toHaveBeenCalled();
+      expect(push).not.toHaveBeenCalled();
+    });
+  });
+});
+
+function remoteParams() {
+  return {
+    cwd: "/test",
+    mcpServers: [],
+    _meta: { claudeCode: { options: { extraArgs: { "sdk-url": "wss://example.test" } } } },
+  };
+}
+
+describe("/plugin and /rc (fork)", () => {
+  it("refreshes the available commands after the reply", async () => {
+    const { agent, sessionUpdate } = createAgent();
+
+    await agent.prompt(prompt("/plugin install x@m"));
+
+    const sent = messages(sessionUpdate);
+    expect(sent.map((update) => update.sessionUpdate)).toEqual([
+      "agent_message_chunk",
+      "available_commands_update",
+    ]);
+    const names = sent[1].availableCommands.map((c: { name: string }) => c.name);
+    expect(names.filter((name: string) => name === "plugin")).toEqual(["plugin"]);
   });
 
   it("treats /rc as /remote-control", async () => {
@@ -259,9 +424,11 @@ describe("ClaudeAcpAgent /plugin and /rc", () => {
     expect(JSON.stringify(sessionUpdate.mock.calls)).toContain("https://claude.ai/code/s");
   });
 
-  it("advertises /plugin and /rc", async () => {
+  it("advertises /plugin, /remote-control and /rc once each", async () => {
     const { agent } = createAgent({ enableRemoteControl: vi.fn() });
     const names = (await agent.availableCommands("session-1")).map((c) => c.name);
-    expect(names).toEqual(expect.arrayContaining(["plugin", "remote-control", "rc"]));
+    for (const name of ["plugin", "remote-control", "rc"]) {
+      expect(names.filter((n) => n === name)).toEqual([name]);
+    }
   });
 });

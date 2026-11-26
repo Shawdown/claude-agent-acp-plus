@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AvailableCommand } from "@agentclientprotocol/sdk/unstable";
 import type { Query, RewindFilesResult } from "@anthropic-ai/claude-agent-sdk";
-import type { CliResult, CliRunner } from "./plugin-command.js";
+import type { CliResult, CliRunner } from "./cli-runner.js";
 import { escapeMarkdown } from "./usage-markdown.js";
 
 export type ExtraCommandName =

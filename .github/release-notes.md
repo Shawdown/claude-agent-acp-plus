@@ -2,7 +2,8 @@ Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the
 
 ## What's new in this release
 
-- Based on upstream claude-agent-acp 0.112.0 (was 0.94.0), with Claude Agent SDK 0.3.331. Highlights: foreground Bash output streams as it runs, MCP servers that Claude Code refuses no longer stop the session from starting, readable MCP tool call titles, and Fast mode stays on after a model switch. See the [upstream changelog](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/CHANGELOG.md).
+- Based on upstream claude-agent-acp 0.113.0 (was 0.112.0), with Claude Agent SDK 0.3.331. Highlights: Remote Control starts on its own when Claude Code is set to start it, and background tasks are tracked correctly. See the [upstream changelog](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/CHANGELOG.md).
+- `/plugin` now runs on upstream's implementation (adds `--json` and `/marketplace`). The fork keeps `/plugin available [filter]` and `/plugin reload`, and still refreshes the command list after each `/plugin` command.
 
 ## Install
 
