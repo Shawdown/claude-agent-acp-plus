@@ -8,6 +8,12 @@ A fork of [agentclientprotocol/claude-agent-acp](https://github.com/agentclientp
 
 It is the agent half of a pair. The UI half is [zed-claude-code-plus](https://github.com/Shawdown/zed-claude-code-plus), a Zed fork that renders these additions. They negotiate through capabilities advertised under `_meta.claudeCodePlus`, so each also works with the stock version of the other.
 
+<p>
+  <img src="docs/claude-code-plus/plan-usage-and-background-tasks.png" alt="Zed Claude Code Plus composer with the usage tooltip open: context window, cost, session and weekly plan limits with reset times; a background task and a running command with a Run in background link" width="560">
+  <br>
+  <img src="docs/claude-code-plus/prompt-cache.png" alt="Composer prompt cache indicator with the tooltip: prompt cache warm, about 60 min left" width="560">
+</p>
+
 ## Highlights
 
 - **Terminal parity:** `/plugin` marketplace management, `/rewind` checkpoints, `/branch`, `/fork`, `/clear`, `/export`, `/diff`, `/tasks`, `/btw`, `/subtask` and more ([full list](#commands-added-by-this-fork)). Claude Code refuses several of these in SDK mode, so the adapter runs them through the SDK control API or the `claude` CLI.
