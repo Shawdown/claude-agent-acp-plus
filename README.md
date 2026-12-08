@@ -1,10 +1,31 @@
 # Claude Agent ACP Plus
 
-A fork of [agentclientprotocol/claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) that adds `/plugin`, `/rc`, and the conversation and session commands of the terminal app to Claude Code threads in Zed and other ACP clients.
+[![Latest release](https://img.shields.io/github/v/release/Shawdown/claude-agent-acp-plus?label=release)](https://github.com/Shawdown/claude-agent-acp-plus/releases/latest)
+[![CI](https://github.com/Shawdown/claude-agent-acp-plus/actions/workflows/ci.yml/badge.svg)](https://github.com/Shawdown/claude-agent-acp-plus/actions/workflows/ci.yml)
+[![Upstream sync](https://github.com/Shawdown/claude-agent-acp-plus/actions/workflows/upstream-sync.yml/badge.svg)](https://github.com/Shawdown/claude-agent-acp-plus/actions/workflows/upstream-sync.yml)
+
+A fork of [agentclientprotocol/claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp), the TypeScript adapter that runs Claude Code (through the Claude Agent SDK) inside Zed and other [Agent Client Protocol](https://agentclientprotocol.com) editors. It closes the gap between Claude Code in an editor and Claude Code in the terminal: the terminal app's conversation, session and plugin commands, plus live plan usage, prompt cache state and background task control.
+
+It is the agent half of a pair. The UI half is [zed-claude-code-plus](https://github.com/Shawdown/zed-claude-code-plus), a Zed fork that renders these additions. They negotiate through capabilities advertised under `_meta.claudeCodePlus`, so each also works with the stock version of the other.
+
+## Highlights
+
+- **Terminal parity:** `/plugin` marketplace management, `/rewind` checkpoints, `/branch`, `/fork`, `/clear`, `/export`, `/diff`, `/tasks`, `/btw`, `/subtask` and more ([full list](#commands-added-by-this-fork)). Claude Code refuses several of these in SDK mode, so the adapter runs them through the SDK control API or the `claude` CLI.
+- **Message editing:** a truncate request rewinds the conversation to before any earlier user message ([details](#editing-previous-messages)).
+- **Usage visibility:** plan usage limits and prompt cache timing sent with each usage update ([details](#plan-usage-limits)).
+- **Background work:** move a running Bash, PowerShell or Agent call to the background; tasks are reported to the client and ended with their Claude Code process.
+- **Faster start:** new sessions claim a prewarmed Claude Code process.
+- **Self-updating:** checks GitHub Releases and installs side by side without touching the running process ([details](#automatic-updates)).
+
+## How the fork is maintained
+
+- **Upstream tracking:** a daily GitHub Actions workflow merges each new upstream release into `main`. `package.json` merges key by key and the lockfile is regenerated; if the merged result passes CI it is merged automatically, otherwise an issue lists the conflicts or failing checks with the steps to merge by hand.
+- **Tests:** the fork's features are covered by the same Vitest suite as upstream, including ACP scenario tests that drive whole sessions and compare every message sent to the client against golden snapshots.
+- **Releases:** bumping `version` in `package.json` builds, tests and publishes a GitHub release ([details](#releasing-a-new-version)).
 
 ## Install
 
-Requires Node.js 22 or newer and the GitHub CLI (`gh`) signed in to an account that can read this private repo.
+Requires Node.js 22 or newer and the GitHub CLI (`gh`), signed in.
 
 1. Install the latest release:
 
