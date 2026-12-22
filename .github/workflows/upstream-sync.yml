@@ -1,10 +1,16 @@
-# Merges each new upstream claude-agent-acp release into main. A merge that
-# resolves and passes the CI checks is pushed straight to main with the
-# version bumped to <upstream>-plus.1, which publishes a release. Anything
-# else opens an issue with the conflicts and the steps to merge locally.
-# Conflicts it resolves itself: files the fork deleted stay deleted,
-# package.json merges by key (scripts/merge-package-json.mjs) and
-# package-lock.json is regenerated.
+# Keeps main on the latest upstream claude-agent-acp release and the latest
+# @anthropic-ai/claude-agent-sdk. The SDK bundles Claude Code, whose built-in
+# model list is what the model picker shows, so a new model appears only once
+# the SDK that knows it is installed, and upstream's pin lags the SDK releases.
+#
+# A merge or SDK update that passes the CI checks is pushed straight to main,
+# which publishes a release: <upstream>-plus.1 after a merge, the next
+# -plus.N after an SDK update alone. Anything else opens an issue.
+# Conflicts the merge resolves itself: files the fork deleted stay deleted,
+# package.json merges by key (scripts/merge-package-json.mjs), package-lock.json
+# is regenerated, and the ACP scenario snapshots are recorded again from the
+# merged code (they always conflict: the fork adds fields to lines upstream
+# re-records).
 name: Upstream sync
 
 on:
@@ -23,11 +29,14 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
       HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
       UPSTREAM: agentclientprotocol/claude-agent-acp
+      SDK: "@anthropic-ai/claude-agent-sdk"
+      SNAPSHOTS: src/tests/acp-scenarios/__snapshots__/
+      SCENARIO_TESTS: src/tests/v1/acp-scenarios.test.ts src/tests/v2/acp-scenarios-v2.test.ts
       BASE: main
 
     steps:
@@ -59,11 +68,15 @@ jobs:
           fi
 
       - name: Use Node.js
-        if: steps.check.outputs.merged == 'false'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: "lts/*"
           cache: "npm"
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Merge release
         id: merge
@@ -72,10 +85,9 @@ jobs:
           TAG: ${{ steps.upstream.outputs.tag }}
           VERSION: ${{ steps.upstream.outputs.version }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           fork_point=$(git merge-base HEAD "$TAG")
           lock_conflict=false
+          snapshot_conflict=false
           if ! git merge --no-ff --no-commit "$TAG"; then
             for path in $(git diff --name-only --diff-filter=U); do
               if git cat-file -e "$fork_point:$path" 2>/dev/null &&
@@ -89,6 +101,11 @@ jobs:
                 git checkout --theirs -- "$path"
                 git add -- "$path"
                 lock_conflict=true
+              elif [ "${path#"$SNAPSHOTS"}" != "$path" ]; then
+                # Recorded again from the merged code below.
+                git checkout --theirs -- "$path"
+                git add -- "$path"
+                snapshot_conflict=true
               fi
             done
           fi
@@ -98,17 +115,56 @@ jobs:
             echo "clean=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          npm version "$VERSION-plus.1" --no-git-tag-version
+          npm version "$VERSION-plus.1" --no-git-tag-version --allow-same-version
           if [ "$lock_conflict" = "true" ]; then
             npm install --package-lock-only --ignore-scripts
           fi
           git add package.json package-lock.json
           git commit -q -m "Merge upstream claude-agent-acp $TAG"
           echo "clean=true" >> "$GITHUB_OUTPUT"
+          echo "snapshots=$snapshot_conflict" >> "$GITHUB_OUTPUT"
+
+      - name: Record the scenario snapshots again
+        if: steps.merge.outputs.snapshots == 'true'
+        # A failure leaves upstream's snapshots, which the CI checks then report.
+        continue-on-error: true
+        run: |
+          npm ci
+          # -u rewrites only the file snapshots; every other assertion still fails the run.
+          npx vitest run -u $SCENARIO_TESTS
+          git add -- "$SNAPSHOTS"
+          git commit -q --amend --no-edit
+
+      - name: Update the Agent SDK
+        id: sdk
+        env:
+          MERGED: ${{ steps.merge.outputs.clean }}
+        run: |
+          current=$(node -p "require('./package.json').dependencies['$SDK']")
+          latest=$(npm view "$SDK" version)
+          newer=$(node --input-type=module -e "
+            const { higherVersion } = await import('./scripts/merge-package-json.mjs');
+            const [current, latest] = process.argv.slice(1);
+            console.log(latest !== current && higherVersion(current, latest) === latest);
+          " "$current" "$latest")
+          echo "Pinned $SDK $current, latest $latest"
+          if [ "$newer" != "true" ]; then
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          npm install --save-exact --ignore-scripts "$SDK@$latest"
+          # A merge in this run already starts a new -plus.1 release.
+          if [ "$MERGED" != "true" ]; then
+            npm version prerelease --preid plus --no-git-tag-version
+          fi
+          git add package.json package-lock.json
+          git commit -q -m "build: update $SDK to $latest"
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
 
       - name: Run CI checks
         id: verify
-        if: steps.merge.outputs.clean == 'true'
+        if: steps.merge.outputs.clean == 'true' || steps.sdk.outputs.updated == 'true'
         continue-on-error: true
         run: |
           npm ci
@@ -122,48 +178,69 @@ jobs:
         run: git push origin "HEAD:$BASE"
 
       - name: Open issue
-        if: steps.check.outputs.merged == 'false' && !(steps.verify.outcome == 'success' && env.HAS_SYNC_TOKEN == 'true')
+        if: >-
+          (steps.check.outputs.merged == 'false' && steps.merge.outputs.clean != 'true') ||
+          (steps.verify.outcome != 'skipped' &&
+          !(steps.verify.outcome == 'success' && env.HAS_SYNC_TOKEN == 'true'))
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.upstream.outputs.tag }}
           VERSION: ${{ steps.upstream.outputs.version }}
+          NEEDS_MERGE: ${{ steps.check.outputs.merged == 'false' }}
           CLEAN: ${{ steps.merge.outputs.clean }}
+          SDK_LATEST: ${{ steps.sdk.outputs.latest }}
           VERIFY: ${{ steps.verify.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          title="Upstream claude-agent-acp $TAG is available"
+          if [ "$NEEDS_MERGE" = "true" ]; then
+            title="Upstream claude-agent-acp $TAG is available"
+          else
+            title="$SDK $SDK_LATEST is available"
+          fi
           if [ -n "$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[].number')" ]; then
             echo "Issue already open"
             exit 0
           fi
           {
-            echo "claude-agent-acp [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) is out and not yet merged into \`$BASE\`."
+            if [ "$NEEDS_MERGE" = "true" ]; then
+              echo "claude-agent-acp [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) is out and not yet merged into \`$BASE\`."
+            else
+              echo "$SDK $SDK_LATEST is out and \`$BASE\` does not use it yet."
+            fi
+            [ -n "$SDK_LATEST" ] && [ "$NEEDS_MERGE" = "true" ] && echo "The run also updated $SDK to $SDK_LATEST."
             echo
-            if [ "$CLEAN" != "true" ]; then
+            if [ "$NEEDS_MERGE" = "true" ] && [ "$CLEAN" != "true" ]; then
               echo "The merge has conflicts in:"
               echo
               sed 's/^/- `/; s/$/`/' "$RUNNER_TEMP/conflicts.txt"
+              if [ -n "$SDK_LATEST" ]; then
+                echo
+                echo "The $SDK update alone: $VERIFY ($RUN_URL)."
+              fi
             elif [ "$VERIFY" != "success" ]; then
-              echo "It merges, but the CI checks fail on the result: $RUN_URL"
+              echo "The CI checks fail on the result: $RUN_URL"
             else
-              echo "It merges and passes the CI checks. Add a \`SYNC_TOKEN\` secret (a fine-grained token with Contents and Workflows write access) to have this workflow push it automatically."
+              echo "It passes the CI checks. Add a \`SYNC_TOKEN\` secret (a fine-grained token with Contents and Workflows write access) to have this workflow push it automatically."
+            fi
+            if [ "$NEEDS_MERGE" = "true" ]; then
+              echo
+              echo "Merge locally:"
+              echo
+              echo '```sh'
+              echo "git fetch https://github.com/$UPSTREAM.git tag $TAG --no-tags"
+              echo "git checkout $BASE"
+              echo "git merge $TAG"
+              echo "node scripts/merge-package-json.mjs"
+              echo "git checkout --theirs package-lock.json $SNAPSHOTS"
+              echo "# resolve the remaining conflicts"
+              echo "npm version $VERSION-plus.1 --no-git-tag-version"
+              echo "npm install --package-lock-only --ignore-scripts"
+              echo "git commit -am \"Merge upstream claude-agent-acp $TAG\""
+              echo "# record the snapshots again on Linux: npx vitest run -u $SCENARIO_TESTS"
+              echo "git push origin $BASE"
+              echo '```'
             fi
             echo
-            echo "Merge locally:"
-            echo
-            echo '```sh'
-            echo "git fetch https://github.com/$UPSTREAM.git tag $TAG --no-tags"
-            echo "git checkout $BASE"
-            echo "git merge $TAG"
-            echo "node scripts/merge-package-json.mjs"
-            echo "git checkout --theirs package-lock.json"
-            echo "# resolve the remaining conflicts"
-            echo "npm version $VERSION-plus.1 --no-git-tag-version"
-            echo "npm install --package-lock-only --ignore-scripts"
-            echo "git commit -am \"Merge upstream claude-agent-acp $TAG\""
-            echo "git push origin $BASE"
-            echo '```'
-            echo
-            echo "Pushing the version bump publishes the release."
+            echo "Pushing a version bump to \`$BASE\` publishes the release."
           } > body.md
           gh issue create --title "$title" --body-file body.md

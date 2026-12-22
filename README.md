@@ -25,7 +25,8 @@ It is the agent half of a pair. The UI half is [zed-claude-code-plus](https://gi
 
 ## How the fork is maintained
 
-- **Upstream tracking:** a daily GitHub Actions workflow merges each new upstream release into `main`. `package.json` merges key by key and the lockfile is regenerated; if the merged result passes CI it is merged automatically, otherwise an issue lists the conflicts or failing checks with the steps to merge by hand.
+- **Upstream tracking:** a daily GitHub Actions workflow merges each new upstream release into `main`. `package.json` merges key by key, the lockfile is regenerated and the ACP scenario snapshots are recorded again from the merged code; if the merged result passes CI it is merged automatically, otherwise an issue lists the conflicts or failing checks with the steps to merge by hand.
+- **Agent SDK tracking:** the same workflow moves the Claude Agent SDK to its newest release without waiting for upstream, and publishes the result if it passes CI. The SDK bundles Claude Code, whose built-in model list is what the model picker shows, so a new model appears within a day of the SDK that knows it.
 - **Tests:** the fork's features are covered by the same Vitest suite as upstream, including ACP scenario tests that drive whole sessions and compare every message sent to the client against golden snapshots.
 - **Releases:** bumping `version` in `package.json` builds, tests and publishes a GitHub release ([details](#releasing-a-new-version)).
 
