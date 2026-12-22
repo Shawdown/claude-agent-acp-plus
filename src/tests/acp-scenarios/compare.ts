@@ -26,6 +26,8 @@
  *   commands of the adapter (see {@link ADAPTER_COMMANDS}), when origin/main
  *   did not list them. The adapter replaces the text of `/mcp` for every
  *   client, and serves `/plugin`, which Claude Code refuses in SDK mode.
+ *   An adapter command that origin/main lists may have another input hint:
+ *   the fork's `/plugin` also runs `available` and `reload`.
  * - The `initialize` response does not advertise
  *   `agentCapabilities.sessionCapabilities.subagents`: the subagents RFD has
  *   only the client capability, and only AIR's draft keeps the agent one.
@@ -262,19 +264,22 @@ function subagentChunk(update: Json | undefined): { key: string; text: string } 
   return { key: `${update.sessionUpdate} ${parent} ${update.messageId}`, text };
 }
 
-function commandNames(update: Json): Set<unknown> {
-  return new Set(((update.availableCommands ?? []) as Json[]).map((command) => command.name));
-}
-
-/** A copy of `got` without the adapter commands that `want` does not list. */
+/** A copy of `got` without the adapter commands that `want` does not list, and
+ *  with the input hint of `want` on those that it lists. */
 function withoutAdapterCommands(want: Json, got: Json): Json {
-  const listed = commandNames(want);
+  const listed = new Map(((want.availableCommands ?? []) as Json[]).map((c) => [c.name, c]));
   const commands = (got.availableCommands ?? []) as Json[];
   return {
     ...got,
-    availableCommands: commands.filter(
-      (command) => listed.has(command.name) || !ADAPTER_COMMANDS.has(command.name as string),
-    ),
+    availableCommands: commands
+      .filter(
+        (command) => listed.has(command.name) || !ADAPTER_COMMANDS.has(command.name as string),
+      )
+      .map((command) =>
+        ADAPTER_COMMANDS.has(command.name as string) && listed.has(command.name)
+          ? { ...command, input: listed.get(command.name)!.input }
+          : command,
+      ),
   };
 }
 

@@ -390,13 +390,15 @@ describe("/plugin", () => {
 });
 
 describe("/clear", () => {
-  it("refuses a prompt and a steer of /clear and sends Claude Code nothing", async () => {
+  // The fork serves `/clear` itself (ADAPTER_OWNED_COMMANDS), keeping the
+  // thread; its aliases still run Claude Code's own command, so they stay refused.
+  it("refuses a prompt and a steer of /new and /reset and sends Claude Code nothing", async () => {
     const { agent, push, sessionUpdate } = createAgent();
 
-    await expect(agent.prompt(prompt("/clear"))).rejects.toMatchObject({
+    await expect(agent.prompt(prompt("/new"))).rejects.toMatchObject({
       code: -32600,
       message:
-        "Invalid request: /clear would start a new conversation that this session can't follow. Start a new session to clear the context.",
+        "Invalid request: /new would start a new conversation that this session can't follow. Start a new session to clear the context.",
     });
     await expect(agent.steer(prompt("/reset"))).rejects.toMatchObject({
       code: -32600,
