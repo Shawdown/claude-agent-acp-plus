@@ -60,6 +60,15 @@ jobs:
           TAG: ${{ steps.upstream.outputs.tag }}
         run: |
           git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$TAG:refs/tags/$TAG"
+          # A version of <upstream>-plus.N says that release is merged. Its tag
+          # must then be a parent, or every later merge starts from an older base.
+          pinned=$(node -p "require('./package.json').version.replace(/-plus\..*$/, '')")
+          pinned_tag="v$pinned"
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$pinned_tag:refs/tags/$pinned_tag"
+          if ! git merge-base --is-ancestor "$pinned_tag" HEAD; then
+            echo "::error::package.json is $pinned-plus, but $pinned_tag is not an ancestor of $BASE. Record the merge: git merge -s ours $pinned_tag"
+            exit 1
+          fi
           if git merge-base --is-ancestor "$TAG" HEAD; then
             echo "merged=true" >> "$GITHUB_OUTPUT"
             echo "$TAG is already part of $BASE"
