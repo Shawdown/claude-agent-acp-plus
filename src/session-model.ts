@@ -1,5 +1,4 @@
 import { RequestError } from "@agentclientprotocol/sdk/unstable";
-import { PROVIDER_ID } from "./providers.js";
 import type { SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
 // matchDeniedModels is marked @alpha in the SDK; API may shift in a future release.
 import {
@@ -9,8 +8,10 @@ import {
   type Settings,
 } from "@anthropic-ai/claude-agent-sdk";
 import { AIR_RECOMMENDED_CONFIG_VALUE_CAPABILITY, withAirMeta } from "./air-extension.js";
-import { bedrockRegionPrefix } from "./gateway-models.js";
+import { bedrockRegionPrefix, PROVIDER_ID } from "./gateway-models.js";
 import { modelReasoningEffortsMeta } from "./session-effort.js";
+import type { QuerySettings } from "./query-settings.js";
+import type { SettingsManager } from "./settings.js";
 
 export const MODEL_CONFIG_ID = "model";
 
@@ -75,7 +76,7 @@ function displayModelVersion(model: ModelInfo, family: string): string | undefin
  * underlying model metadata. Multi-word/custom labels remain untouched.
  * Context size remains in the option description; if normalization would
  * collide, callers fall back to the original labels. */
-function versionedModelDisplayName(model: ModelInfo): string {
+export function versionedModelDisplayName(model: ModelInfo): string {
   const versionable = model.displayName.match(VERSIONABLE_MODEL_DISPLAY_PATTERN);
   if (!versionable) return model.displayName;
   const version = displayModelVersion(model, versionable[1]);
@@ -644,6 +645,14 @@ export function narrowToGatewayModels(
   if (narrowed.some((model) => listed.has(normalizeModelId(model.resolvedModel ?? model.value)))) {
     return narrowed;
   }
+  return noCompatibleModels(models);
+}
+
+/**
+ * The result when the provider serves none of `models`: session setup fails
+ * when every row has a nonempty `resolvedModel`, else no row is offered.
+ */
+export function noCompatibleModels(models: ModelInfo[]): ModelInfo[] {
   if (models.length > 0 && models.every((model) => model.resolvedModel?.trim())) {
     throw RequestError.internalError(
       { providerId: PROVIDER_ID },
@@ -727,6 +736,8 @@ export async function getAvailableModels(
   sessionId: string,
   resumedModelHint?: string,
   narrowedByGateway = false,
+  /** Claude Code's `get_settings` answer for this query, read after `initialize`. */
+  cliSettings?: QuerySettings,
 ): Promise<SessionModelState> {
   // A gateway that lists none of the SDK's models leaves none to offer
   // (`narrowToGatewayModels`). The session stays on the model the SDK runs,
@@ -738,20 +749,29 @@ export async function getAvailableModels(
     };
   }
 
-  const settings = settingsManager.getSettings();
+  // The `model` setting as the running CLI resolved it, which also counts the
+  // tiers that `settingsManager` does not read (the `settings` option of the
+  // query). Without the CLI's answer, the settings of this process.
+  const settings = cliSettings?.effective ?? settingsManager.getSettings();
+  const appliedModel =
+    typeof cliSettings?.applied?.model === "string" && cliSettings.applied.model.trim()
+      ? cliSettings.applied.model
+      : undefined;
 
   let currentModel = models[0];
   let resolvedFromInput: string | undefined;
   // Model priority (highest to lowest):
-  // 1. ANTHROPIC_MODEL environment variable
+  // 1. ANTHROPIC_MODEL environment variable (settings `env` block wins over launch env)
   // 2. settings.model (user configuration)
   // 3. the resumed session's live model (resumed sessions only)
   // 4. models[0] (default first model)
-  if (process.env.ANTHROPIC_MODEL) {
-    const match = resolveModelPreference(models, process.env.ANTHROPIC_MODEL);
+  const rawEnvModel = settings.env?.ANTHROPIC_MODEL ?? process.env.ANTHROPIC_MODEL;
+  const envModel = typeof rawEnvModel === "string" && rawEnvModel.trim() ? rawEnvModel : undefined;
+  if (envModel) {
+    const match = resolveModelPreference(models, envModel);
     if (match) {
       currentModel = match;
-      resolvedFromInput = process.env.ANTHROPIC_MODEL;
+      resolvedFromInput = envModel;
     }
   } else if (typeof settings.model === "string") {
     const match = resolveSettingsModel(models, settings.model, logger);
@@ -771,10 +791,27 @@ export async function getAvailableModels(
     currentModel = resumedModelHint ? matchResumedModel(models, resumedModelHint) : currentModel;
   }
 
+  // A fresh session can run a model that effective settings do not show
+  // (e.g. the query's `model` option). Report the listed row the CLI runs;
+  // keep `default` when it resolves to that applied model. No `setModel`:
+  // the CLI already runs it.
+  if (
+    resolvedFromInput === undefined &&
+    !isResumedSession &&
+    appliedModel !== undefined &&
+    currentModel.value === "default"
+  ) {
+    const applied = canonicalizeModelId(appliedModel);
+    const runsApplied = (model: ModelInfo) =>
+      canonicalizeModelId(model.resolvedModel ?? model.value) === applied;
+    if (!runsApplied(currentModel)) currentModel = models.find(runsApplied) ?? currentModel;
+  }
+
   // Skip the setModel round-trip when we can prove the SDK has already landed
-  // on the same model. Two cases qualify:
-  //  (a) No override applied — currentModel is the SDK's own default (or, on
-  //      resume, the live model read back from the SDK above); nothing to sync.
+  // on the same model. Three cases qualify:
+  //  (a) No override applied — currentModel is the SDK's own default, the row
+  //      that `applied.model` names (fresh sessions), or, on resume, the live
+  //      model read back from the SDK above; nothing to sync.
   //  (b) The resolver returned the user's input verbatim AND that value exists
   //      in the SDK's original model list — meaning no fuzzy match or
   //      allowlist rewrite was involved, and the SDK (which reads the same
@@ -782,6 +819,8 @@ export async function getAvailableModels(
   //      This only holds for fresh sessions: a resumed session lands on the
   //      transcript's model regardless of env/settings, so the override must
   //      be re-asserted to keep the reported model truthful.
+  //  (c) The CLI reports that it runs the model that `currentModel` resolves
+  //      to (`cliRunsSelectedModel` below), on a fresh or a resumed session.
   // Anything else (fuzzy match, allowlist-synthesized value, alias) gets a
   // setModel call so we don't drift from the user's intended pin.
   // Case (a) does not hold when `narrowToGatewayModels` left the SDK on a
@@ -810,7 +849,20 @@ export async function getAvailableModels(
   // When the switch fails, the SDK stays on the model it ran before it.
   const modelBeforeSwitch = (): ModelInfo =>
     switchToListed && sdkDefault !== undefined ? sdkDefault : models[0];
+  // `applied.model` is the model that the CLI runs: `claude-sonnet-5-5` for a
+  // `claude-sonnet-5-5[1m]` pin (it drops the hint of a model whose only
+  // window is 1M), `claude-sonnet-4-6[1m]` for the 1M lane of a model that
+  // also has a 200k one. The ids are compared with their hints, so a session
+  // on the 200k lane still gets a `[1m]` row set. On a resumed session the
+  // CLI has restored the transcript's model before it answers `get_settings`
+  // (seen on 2.1.333); nothing here enforces that order.
+  const cliRunsSelectedModel =
+    appliedModel !== undefined &&
+    sdkSawSameValue &&
+    canonicalizeModelId(currentModel.resolvedModel ?? currentModel.value) ===
+      canonicalizeModelId(appliedModel);
   const skipSetModel =
+    cliRunsSelectedModel ||
     (resolvedFromInput === undefined && !switchToListed) ||
     (!isResumedSession && currentModel.value === resolvedFromInput && sdkSawSameValue);
   if (!skipSetModel) {
@@ -860,6 +912,11 @@ export async function getAvailableModels(
     }
   }
 
+  return { availableModels: modelRows(models), currentModelId: currentModel.value };
+}
+
+/** The rows of the `model` option for `models`, each with a name that no other row has. */
+export function modelRows(models: ModelInfo[]): SessionModelState["availableModels"] {
   const displayNames = models.map(versionedModelDisplayName);
   const displayNameCounts = new Map<string, number>();
   for (const name of displayNames) {
@@ -872,17 +929,63 @@ export async function getAvailableModels(
   for (const name of names) {
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
   }
+  return models.map((model, index) => ({
+    modelId: model.value,
+    // Allowlisted aliases can inherit the same SDK label. Keep every ID
+    // selectable, but distinguish the rows for clients that show only names.
+    name: nameCounts.get(names[index]) === 1 ? names[index] : `${names[index]} (${model.value})`,
+    description: model.description,
+  }));
+}
 
-  return {
-    availableModels: models.map((model, index) => ({
-      modelId: model.value,
-      // Allowlisted aliases can inherit the same SDK label. Keep every ID
-      // selectable, but distinguish the rows for clients that show only names.
-      name: nameCounts.get(names[index]) === 1 ? names[index] : `${names[index]} (${model.value})`,
-      description: model.description,
-    })),
-    currentModelId: currentModel.value,
-  };
+/** The parts of `SettingsManager` that pick the models of a session. */
+export type ModelSelectionSettings = Pick<
+  SettingsManager,
+  "getModelSelectionSettings" | "getManagedDeniedModels"
+>;
+
+/**
+ * Whether the settings files or `configured` have an `availableModels`
+ * allowlist: the listed ids of a model list then join it (`routedSettings`).
+ */
+export function hasAllowlist(
+  settings: Pick<SettingsManager, "getModelSelectionSettings">,
+  configured: Settings | undefined,
+): boolean {
+  return settings.getModelSelectionSettings(configured).availableModels !== undefined;
+}
+
+/**
+ * The rows of a session: `sdkModels`, with the row of `resumedModel`, the
+ * model of a resumed session, under its family alias
+ * ({@link aliasResumedModelRow}), narrowed by the `availableModels`
+ * allowlist of `querySettings`, the settings that the query got, and then by
+ * the route (`narrow`, which is `routedModels`). With an allowlist, `narrow`
+ * also gets the rows before it, else `undefined`: a model list finds the
+ * targets of its entries there (`resolveModelList`). The allowlist rebuilds the
+ * rows from the user's exact spellings and `modelOverrides` targets, and drops
+ * the managed `deniedModels`. Session setup on v1 and v2 and the refresh of a
+ * running session's model list all pick their rows here. The result has the
+ * rows as `models`, and the SDK rows with the alias as `sdkModels`.
+ */
+export async function sessionModelRows(
+  sdkModels: ModelInfo[],
+  settings: ModelSelectionSettings,
+  querySettings: Settings | undefined,
+  narrow: (models: ModelInfo[], beforeAllowlist: ModelInfo[] | undefined) => ModelInfo[],
+  resumedModel?: string,
+): Promise<{ models: ModelInfo[]; sdkModels: ModelInfo[] }> {
+  const listed = aliasResumedModelRow(sdkModels, resumedModel);
+  const { availableModels, modelOverrides } = settings.getModelSelectionSettings(querySettings);
+  if (!Array.isArray(availableModels))
+    return { models: narrow(listed, undefined), sdkModels: listed };
+  const allowed = await applyAvailableModelsAllowlist(
+    listed,
+    availableModels,
+    modelOverrides,
+    settings.getManagedDeniedModels(),
+  );
+  return { models: narrow(allowed, listed), sdkModels: listed };
 }
 
 /** The display name of the model id `model` in `modelInfos`, if it is there. */

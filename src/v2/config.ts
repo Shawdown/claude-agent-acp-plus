@@ -62,6 +62,7 @@ import {
   effortForModelSwitch,
   settleEffortAfterModelSwitch,
   settingsEffortForModel,
+  withEffortInEffect,
   type EffortState,
 } from "../session-effort.js";
 import {
@@ -81,24 +82,32 @@ import {
   resolveModelPreference,
   type SessionModelState,
 } from "../session-model.js";
+import type { SettingsManager } from "../settings.js";
+import { refreshedSessionModels } from "../model-list-refresh.js";
+import type { ProviderConfig } from "../providers.js";
 import {
   MODE_CONFIG_ID,
   SessionModeManager,
-  type ModeAvailability,
   type SessionMode,
+  type StartMode,
 } from "../session-mode.js";
 import { noticeUpdate } from "../session-notices.js";
 import {
   createUltracodeConfigOption,
-  readUltracodeSettings,
+  readSettingsReport,
   ultracodeSupported,
   ultracodeWorkflowsEnabled,
 } from "../session-ultracode.js";
+import { rejectSkippedSettings } from "../startup-failure.js";
 import { v1SetSessionConfigOptionRequest, v2ConfigOptions } from "./session-requests.js";
 
 type ConfigQuery = Pick<
   Query,
-  "setPermissionMode" | "setModel" | "applyFlagSettings" | "supportedAgents"
+  | "setPermissionMode"
+  | "setModel"
+  | "applyFlagSettings"
+  | "supportedAgents"
+  | "initializationResult"
 >;
 
 /** Every v2 client takes boolean config options. */
@@ -126,7 +135,21 @@ export interface ConfigSetup {
   airClient: boolean;
   /** A `providers/set` gateway listed the models, so only those can run. */
   narrowsModels: boolean;
+  /**
+   * The settings manager, and the client's and the environment's settings
+   * without the route: a model list refresh merges the new route into them
+   * and reads the user's allowlist.
+   */
+  modelSelection: ModelSelection;
 }
+
+/** The settings of a session that its model selection reads. */
+type ModelSelection = {
+  settings: SettingsManager;
+  configured: Settings | undefined;
+  /** The model of the transcript that the session resumed, if it resumed one. */
+  resumedModel?: string;
+};
 
 export class SessionConfig {
   private readonly session: ConfigSession;
@@ -145,7 +168,7 @@ export class SessionConfig {
   /** The end of the last change (see the module doc). */
   private changes: Promise<void> = Promise.resolve();
   /** A model id the option does not list goes to Claude Code (`configOptionValue`), unless a gateway listed the models. */
-  private readonly passUnlistedModels: boolean;
+  private passUnlistedModels: boolean;
 
   private constructor(
     private readonly sessionId: string,
@@ -153,7 +176,7 @@ export class SessionConfig {
     modes: SessionModeState,
     models: SessionModelState,
     /** What Claude Code reports of each model: its descriptions and capabilities. */
-    private readonly modelInfos: ModelInfo[],
+    private modelInfos: ModelInfo[],
     state: {
       agents: AgentInfo[];
       currentAgent: string;
@@ -165,6 +188,8 @@ export class SessionConfig {
       configOptions: SessionConfigOption[];
     },
     private readonly effortSettings: () => Settings,
+    /** See {@link ConfigSetup.modelSelection}. */
+    private readonly modelSelection: ModelSelection,
     /** The client declared AIR's `recommendedValue` (see the module doc). */
     private readonly recommendedValue: boolean,
     /** The client is AIR (see the module doc). */
@@ -214,7 +239,8 @@ export class SessionConfig {
   static async start(
     sessionId: string,
     query: ConfigQuery & Query,
-    mode: { mode: PermissionMode; builtInDefault: boolean } & ModeAvailability,
+    /** The start mode, and the mode that the query was started in. */
+    mode: StartMode & { startedIn: PermissionMode },
     models: SessionModelState,
     modelInfos: ModelInfo[],
     currentModelInfo: ModelInfo | undefined,
@@ -233,6 +259,7 @@ export class SessionConfig {
       query,
       requestedMode: mode.mode,
       builtInDefault: mode.builtInDefault,
+      startedIn: mode.startedIn,
       currentModelInfo,
       currentModelId: models.currentModelId,
       allowBypass: mode.allowBypass,
@@ -252,7 +279,8 @@ export class SessionConfig {
       ? undefined
       : normalizeFastModeDisabledReason(setup.fastMode.disabledReason);
     const settings = setup.effortSettings();
-    const ultracodeReport = await readUltracodeSettings(query);
+    const { ultracode: ultracodeReport, settingsErrors } = await readSettingsReport(query);
+    rejectSkippedSettings(settingsErrors);
     const ultracodeEnabled = ultracodeReport?.requested ?? settings.ultracode === true;
     const workflowsEnabled = ultracodeWorkflowsEnabled(ultracodeReport, currentModelInfo);
     const clientEffort = setup.client?.effort;
@@ -305,9 +333,11 @@ export class SessionConfig {
         fastModeDisabledReason,
         ultracodeEnabled,
         ultracodeWorkflowsEnabled: workflowsEnabled,
-        configOptions,
+        // After the apply above.
+        configOptions: await withEffortInEffect(query, configOptions),
       },
       setup.effortSettings,
+      setup.modelSelection,
       setup.recommendedValue,
       setup.airClient,
       notify,
@@ -334,6 +364,10 @@ export class SessionConfig {
   currentModel(): { id: string; info: ModelInfo | undefined } {
     const id = this.session.models.currentModelId;
     return { id, info: this.modelInfos.find((model) => model.value === id) };
+  }
+
+  currentMode(): string {
+    return this.session.modes.currentModeId;
   }
 
   availableModeIds(): string[] {
@@ -412,9 +446,7 @@ export class SessionConfig {
           this.session.autoModeFallbackWarningPending = false;
         }
       }
-      if (this.session.modes.currentModeId === "plan") {
-        this.session.prePlanMode = previous.session.prePlanMode;
-      }
+      this.keepPrePlanMode(previous.prePlanMode());
       // The user's intent, not the option: a model without support hides it.
       if (this.ultracodeEnabled !== previous.ultracodeEnabled) {
         await restore("ultracode", () => this.setUltracode(previous.ultracodeEnabled));
@@ -434,6 +466,48 @@ export class SessionConfig {
           await select(AGENT_CONFIG_ID, previous.currentAgent);
         }
       }
+    });
+  }
+
+  /**
+   * In plan mode, the session returns to `prePlanMode`: the mode that the
+   * session it continues left for plan mode (a restart's old query, or a
+   * fork's source). Outside plan mode there is nothing to return to.
+   */
+  keepPrePlanMode(prePlanMode: string | undefined): void {
+    if (this.session.modes.currentModeId === "plan") {
+      this.session.prePlanMode = prePlanMode;
+    }
+  }
+
+  /**
+   * The route of the session got another model list: the running query takes
+   * the model keys of `provider`, and the session offers its models
+   * (`refreshedSessionModels`). The options are then rebuilt for the current
+   * model, as at a model switch. Rejects, and the options stay as they were,
+   * when Claude Code refuses the model list or the switch, or when the new
+   * route has no compatible model.
+   */
+  refreshModels(provider: ProviderConfig): Promise<void> {
+    return this.serialized(async () => {
+      const { settings, configured, resumedModel } = this.modelSelection;
+      const refreshed = await refreshedSessionModels(
+        {
+          query: this.session.query,
+          config: provider,
+          settings,
+          configured,
+          resumedModel,
+          sessionId: this.sessionId,
+          logger: this.logger,
+        },
+        this.session.models.currentModelId,
+      );
+      this.modelInfos = refreshed.modelInfos;
+      this.session.modelInfos = refreshed.modelInfos;
+      this.passUnlistedModels = provider.listedModels === undefined;
+      this.session.models = refreshed.models;
+      await this.recordModel(refreshed.models.currentModelId);
     });
   }
 
@@ -507,25 +581,11 @@ export class SessionConfig {
     }
   }
 
-  /**
-   * Sets the mode `requested` on the query, and records it once Claude Code
-   * took it: `auto` that the model cannot serve runs as its fallback, with a
-   * notice.
-   */
-  enterMode(requested: PermissionMode): Promise<void> {
-    return this.serialized(() => this.applyMode(requested));
-  }
-
-  /** The mode that `requested` runs as on the current model (see the module doc). */
-  effectiveMode(requested: PermissionMode): PermissionMode {
-    return this.rules.effectiveMode(this.session, requested);
-  }
-
   private async applyMode(requested: PermissionMode, duringSetup = false): Promise<void> {
-    const mode = this.rules.effectiveMode(this.session, requested);
-    await this.session.query.setPermissionMode(mode);
-    this.rules.syncConfig(this.session, mode);
-    if (mode !== requested) await this.warnOfFallback(duringSetup);
+    const asked = this.rules.effectiveMode(this.session, requested);
+    // The mode that Claude Code names in its answer, not always the one asked for.
+    this.rules.syncConfig(this.session, await this.rules.setQueryMode(this.session, asked));
+    if (asked !== requested) await this.warnOfFallback(duringSetup);
   }
 
   /** The notice of an Auto mode fallback: now, or with the next prompt during setup. */
@@ -718,8 +778,11 @@ export class SessionConfig {
       (settings) => this.session.query.applyFlagSettings(settings),
     );
     this.effort = effort.state;
-    this.session.configOptions = options.flatMap((option) =>
-      option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+    this.session.configOptions = await withEffortInEffect(
+      this.session.query,
+      options.flatMap((option) =>
+        option.id !== EFFORT_CONFIG_ID ? [option] : effort.option ? [effort.option] : [],
+      ),
     );
     // The model switch already happened: a failed effort sync only logs.
     if ("error" in effort) {

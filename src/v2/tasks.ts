@@ -109,6 +109,7 @@ import { AcpToolCallRenderer } from "../tool-calls/renderer.js";
 import type { BackgroundItem, V2Background, WorkStateName } from "./background.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
 import { type WorkflowCardProgress, workflowCard, workflowSnapshot } from "../workflow-progress.js";
+import { childTaskState } from "../tools.js";
 import { ChildConfigurations } from "./child-config.js";
 import { SessionOutput } from "./stream.js";
 import { REPLAY_COMPLETE } from "./setup.js";
@@ -631,9 +632,11 @@ export class SessionTasks {
   /** Reads the subagents that the history `messages` launched, for its replay. */
   loadReplay(messages: SessionMessage[]): Promise<SubagentReplay | undefined> {
     return SubagentReplay.load(this.host, messages, {
-      working: (sessionId) => this.children.get(sessionId)?.working === true,
-      configuration: (sessionId) =>
-        this.hasChild(sessionId) ? this.configs.published(sessionId) : undefined,
+      live: {
+        working: (sessionId) => this.children.get(sessionId)?.working === true,
+        configuration: (sessionId) =>
+          this.hasChild(sessionId) ? this.configs.published(sessionId) : undefined,
+      },
     });
   }
 
@@ -1034,19 +1037,23 @@ export class SessionTasks {
   /**
    * Claude Code's query ended: its tasks ended with its process. Terminals
    * exit and background tool calls are cancelled; a child that worked ends
-   * `error`, as the root's work does.
+   * `error`, as the root's work does, or `cancelled` when the client's
+   * `session/rewind` ended the query. Nothing is reported for `undefined`:
+   * the session closes.
    */
-  queryEnded(error: { code: number; message: string } | undefined): void {
+  queryEnded(end: { code: number; message: string } | "cancelled" | undefined): void {
     this.stopForeground();
     this.releaseHeldEnds();
     for (const [taskId, terminal] of this.terminals) {
       terminal.tail?.stop();
-      if (error) this.exitTerminal(taskId);
+      if (end) this.exitTerminal(taskId);
     }
-    if (!error) return;
+    if (!end) return;
     for (const [taskId] of this.toolCalls) this.endToolCall(taskId, "stopped");
+    const outcome: IdleOutcome =
+      end === "cancelled" ? { stopReason: "cancelled" } : { stopReason: "error", error: end };
     for (const child of this.children.values()) {
-      if (child.announced && child.working) this.endRun(child, { stopReason: "error", error });
+      if (child.announced && child.working) this.endRun(child, outcome);
     }
     this.level = new Map();
     this.publish();
@@ -1650,7 +1657,7 @@ export class SessionTasks {
       this.host.translator,
       (update) => this.host.send({ sessionId: child.sessionId, update }),
       this.host.logger,
-      true,
+      { subagent: true, taskState: childTaskState(this.rootOutput.taskState) },
     );
     output.route = (notification) => this.route(output, notification, child);
     child.output = output;

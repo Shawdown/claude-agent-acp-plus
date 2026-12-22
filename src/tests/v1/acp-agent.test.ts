@@ -55,6 +55,7 @@ import type { AcpClient } from "../../acp-client.js";
 import type { UnservedMcpServer } from "../../mcp-servers.js";
 import type { SDKMessageFilter } from "../../new-session-meta.js";
 import { SessionTitles } from "../../session-titles.js";
+import { gatewayAuthStatus, notLoggedInAuthStatus } from "../../auth-status.js";
 import { SessionBackgroundWork } from "../../v1/background-work.js";
 import {
   formatUsageResponse,
@@ -63,13 +64,16 @@ import {
 } from "../../usage-markdown.js";
 import { Pushable } from "../../utils.js";
 import {
+  cliSettingsReport,
   heldRequest,
   initializeClient,
   makeMockQuery,
+  thinkingSignature,
   transcriptAssistant,
   transcriptCompactBoundary,
   transcriptCompactSummary,
   transcriptUser,
+  usageRead,
   writeTranscript,
 } from "../helpers.js";
 import { acpProtocolRouter } from "../../serve.js";
@@ -485,14 +489,8 @@ describe("task plan lifecycle", () => {
     });
     await initializeClient(agent, { plan: {} });
 
-    await agent.prompt({
-      sessionId: "test-session",
-      prompt: [{ type: "text", text: "Start over" }],
-    });
-    await agent.prompt({
-      sessionId: "test-session",
-      prompt: [{ type: "text", text: "Start fresh" }],
-    });
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "Plan" }] });
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "Again" }] });
 
     const entries = (content: string) => [{ content, status: "in_progress", priority: "medium" }];
     expect(
@@ -535,7 +533,8 @@ describe.skipIf(!process.env.RUN_INTEGRATION_TESTS)("ACP subprocess integration"
     child.on("exit", (exit) => {
       console.error("Exited with", exit);
     });
-  });
+    // `tsc` takes about 6 s alone, and more than the default 10 s beside the other test files.
+  }, 60_000);
 
   afterAll(() => {
     child.kill();
@@ -987,6 +986,32 @@ describe("Central auth settings integration", () => {
     expect(notification).toHaveBeenLastCalledWith("_auth/status_update", {
       authStatus: { kind: "api_key", label: "Anthropic API key", detail: "API key helper" },
     });
+  });
+
+  it("reports the identity of a helper that only the CLI's policy names", async () => {
+    await writeFile(
+      path.join(process.env.CLAUDE_CONFIG_DIR!, "settings.json"),
+      JSON.stringify({ apiKeyHelper: "ordinary-helper" }),
+    );
+    querySpy.mockImplementation(
+      () =>
+        makeMockQuery({
+          initializationResult: async () => ({
+            models: [{ value: "id", displayName: "name", description: "description" }],
+            account: { apiProvider: "firstParty", apiKeySource: "apiKeyHelper" },
+          }),
+          getSettings: async () =>
+            cliSettingsReport({
+              user: { apiKeyHelper: "ordinary-helper" },
+              policy: { apiKeyHelper: "central proxy start" },
+            }),
+        }) as unknown as agentSdk.Query,
+    );
+    await agent.newSession({ cwd: fixture, mcpServers: [] });
+    // Never the identity of the user's own helper, which the session does not run.
+    expect(notification.mock.calls.map(([, params]) => params.authStatus.kind)).toEqual([
+      "gateway",
+    ]);
   });
 
   it.each(["central proxy start", "", "ordinary-helper"])(
@@ -3245,6 +3270,135 @@ describe("task notification replay", () => {
     });
   });
 
+  describe("the end of a background Agent", () => {
+    const agentCapabilities = {
+      subagents: {},
+      _meta: { jetbrains: { air: { version: 1, capabilities: ["asyncTasks"] } } },
+    } as ClientCapabilities;
+    const backgroundLaunch = (inputFlag: boolean) => [
+      record({
+        type: "assistant",
+        uuid: "a1",
+        message: {
+          id: "m1",
+          role: "assistant",
+          model: "claude-opus-5",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_agent",
+              name: "Agent",
+              input: {
+                description: "Explore",
+                prompt: "Look around",
+                ...(inputFlag ? { run_in_background: true } : {}),
+              },
+            },
+          ],
+        },
+      }),
+      record({
+        type: "user",
+        uuid: "u2",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_agent",
+              content: [{ type: "text", text: "Async agent launched successfully.\nagentId: a1" }],
+            },
+          ],
+        },
+      }),
+    ];
+    const agentNotification = (status: string, uuid = `u-${status}`) =>
+      record({
+        type: "user",
+        uuid,
+        message: { role: "user", content: notificationText(status, "toolu_agent") },
+        origin: { kind: "task-notification" },
+      });
+    const later = record({
+      type: "user",
+      uuid: "u9",
+      message: { role: "user", content: "What did it find?" },
+    });
+    const trace = (updates: AcpSessionNotification[]) =>
+      updates.flatMap(({ sessionId: target, update }) =>
+        update.sessionUpdate === "subagent_spawned" ||
+        update.sessionUpdate === "subagent_state_update" ||
+        update.sessionUpdate === "user_message_chunk"
+          ? [
+              [
+                target,
+                update.sessionUpdate,
+                (update as { state?: string }).state ??
+                  (update as { content?: { text?: string } }).content?.text,
+              ],
+            ]
+          : [],
+      );
+
+    it.each([
+      { status: "completed", state: "completed" },
+      { status: "failed", state: "failed" },
+      { status: "stopped", state: "cancelled" },
+    ])("sends the $status end at the position of its notification", async ({ status, state }) => {
+      const updates = await replay(
+        [...backgroundLaunch(false), agentNotification(status), later],
+        agentCapabilities,
+      );
+
+      expect(trace(updates)).toEqual([
+        ["s1", "subagent_spawned", undefined],
+        ["s1", "subagent_state_update", state],
+        ["s1", "user_message_chunk", "What did it find?"],
+        // The end state of each child after the history.
+        ["s1", "subagent_state_update", state],
+      ]);
+      expect(
+        updates.find(({ update }) => update.sessionUpdate === "subagent_state_update")?.update,
+      ).toEqual({
+        sessionUpdate: "subagent_state_update",
+        subagentSessionId: "s1:replay-subagent:toolu_agent",
+        state,
+      });
+    });
+
+    it("sends a repeated notification of the same end once at its position", async () => {
+      const updates = await replay(
+        [
+          ...backgroundLaunch(true),
+          agentNotification("completed"),
+          agentNotification("completed", "u-again"),
+          later,
+        ],
+        agentCapabilities,
+      );
+
+      expect(trace(updates)).toEqual([
+        ["s1", "subagent_spawned", undefined],
+        ["s1", "subagent_state_update", "completed"],
+        ["s1", "user_message_chunk", "What did it find?"],
+        ["s1", "subagent_state_update", "completed"],
+      ]);
+    });
+
+    it.each([false, true])(
+      "does not take the launch result for the end of a child without a notification (input flag %s)",
+      async (inputFlag) => {
+        const updates = await replay(backgroundLaunch(inputFlag), agentCapabilities);
+
+        // The process that ran the child is gone, so the load ends it as disconnected.
+        expect(trace(updates)).toEqual([
+          ["s1", "subagent_spawned", undefined],
+          ["s1", "subagent_state_update", "disconnected"],
+        ]);
+      },
+    );
+  });
+
   it("keeps a task-notification delivery with a subkind as a prompt", async () => {
     const updates = await replay([
       record({
@@ -3279,7 +3433,7 @@ describe("meta messages from other agents, sessions and channels", () => {
 
   it("isReplayHiddenMetaMessage matches only meta messages with an inter-agent origin", () => {
     expect(isReplayHiddenMetaMessage(peerMessage)).toBe(true);
-    for (const kind of ["channel", "observer", "observer-activity", "slack-ping"]) {
+    for (const kind of ["channel", "observer", "observer-activity", "slack-ping", "voice-call"]) {
       expect(isReplayHiddenMetaMessage({ ...peerMessage, origin: { kind } })).toBe(true);
     }
     // Not meta: an un-framed message persisted as a normal user turn.
@@ -3422,6 +3576,8 @@ describe("usage-limit failure replay", () => {
         revision: 1,
       }),
     );
+    // The transcript keeps no rate_limit_event to take the reset time from.
+    expect(failure).not.toHaveProperty("resetsAt");
     expect(
       updates.some(
         (update) =>
@@ -3768,7 +3924,17 @@ describe("usage-limit failure replay", () => {
 });
 
 describe("compacted session replay", () => {
-  it("replays the messages before the compaction, then the compaction", async () => {
+  it.each([
+    ["", transcriptCompactBoundary("b1", "a1")],
+    [
+      " (a parent that is not in the transcript)",
+      // Claude Code lists "missing" in `allUuids`, but does not write it.
+      transcriptCompactBoundary("b1", "missing", {
+        preservedSegment: { headUuid: "a1", anchorUuid: "s1", tailUuid: "a1" },
+        preservedMessages: { anchorUuid: "s1", uuids: ["a1"], allUuids: ["a1", "missing"] },
+      }),
+    ],
+  ])("replays the messages before the compaction, then the compaction%s", async (_, boundary) => {
     const configDir = await mkdtemp(path.join(os.tmpdir(), "claude-acp-compacted-replay-"));
     const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = configDir;
@@ -3779,7 +3945,7 @@ describe("compacted session replay", () => {
       await writeTranscript(path.join(configDir, "projects", "-tmp-proj"), sessionId, [
         transcriptUser("u1", "hi"),
         transcriptAssistant("a1", "Hello"),
-        transcriptCompactBoundary("b1", "a1"),
+        boundary,
         transcriptCompactSummary("s1"),
         transcriptUser("u2", "identify yourself"),
         transcriptAssistant("a2", "Claude"),
@@ -3852,6 +4018,47 @@ describe("session/list", () => {
       [{ dir: "/workspace", includeWorktrees: false, limit: 1001, offset: 0 }],
       [{ dir: "/workspace", includeWorktrees: false, limit: 1001, offset: 1000 }],
     ]);
+  });
+
+  it.each([
+    { params: { cwd: "/local/project" }, expectedCwd: "/local/project" },
+    { params: {}, expectedCwd: "/workspace" },
+  ])("reports the SDK session directory for $params", async ({ params, expectedCwd }) => {
+    const recorded = sdkSession(0);
+    vi.mocked(listSessions).mockResolvedValueOnce([recorded, { ...sdkSession(1), cwd: undefined }]);
+
+    const { sessions } = await agent().listSessions(params);
+
+    expect(sessions.map(({ sessionId, cwd }) => ({ sessionId, cwd }))).toEqual([
+      { sessionId: recorded.sessionId, cwd: expectedCwd },
+    ]);
+  });
+
+  it("lists a session whose cwd lies past the part of the transcript that the SDK reads", async () => {
+    // Its own config folder: a real-CLI run (`RUN_INTEGRATION_TESTS`) sets none.
+    const configDir = await mkdtemp(path.join(os.tmpdir(), "session-list-"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    try {
+      const sessionId = randomUUID();
+      // As Claude Code stores a first prompt with an image: the record names its
+      // cwd after the message, and the SDK looks for it in the first 64 KB only.
+      const source = { type: "base64", media_type: "image/png", data: "A".repeat(100_000) };
+      const content = [
+        { type: "text", text: "What is on this screenshot?" },
+        { type: "image", source },
+      ];
+      await writeTranscript(path.join(configDir, "projects", "-screenshots"), sessionId, [
+        { type: "user", uuid: "u1", message: { role: "user", content }, cwd: "/screenshots" },
+      ]);
+
+      // The SDK itself lists the stored session, without a cwd.
+      const { sessions } = await agent().listSessions({});
+
+      expect(sessions).toMatchObject([{ sessionId, cwd: "/screenshots" }]);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(configDir, { recursive: true, force: true, maxRetries: 5 });
+    }
   });
 
   it("rejects a relative cwd", async () => {
@@ -4372,6 +4579,8 @@ describe("subagent transcript replay", () => {
                 : [];
             case "notice":
               return [`${on} notice ${u.title}: ${u.description}`];
+            case "plan":
+              return [`${on} plan ${u.entries.map((entry: any) => entry.content).join(", ")}`];
             case "user_message_chunk":
             case "agent_message_chunk":
               return [`${on} ${update.sessionUpdate} ${u.content.text}`];
@@ -4385,6 +4594,35 @@ describe("subagent transcript replay", () => {
         await rm(configDir, { recursive: true, force: true });
       }
     }
+
+    it("replays a subagent's tasks to its own plan", async () => {
+      const createTask = (id: string, number: number, subject: string) => [
+        assistant(`a-${id}`, [toolUse(id, "TaskCreate", { subject, description: subject })]),
+        user(`u-${id}`, [toolResult(id, `Task #${number} created successfully: ${subject}`)]),
+      ];
+      const trace = await replayRfd(
+        [
+          user("u1", "Go"),
+          ...createTask("toolu_create", 1, "Delegate"),
+          assistant("a2", [toolUse("toolu_agent", "Agent", { prompt: "List the files" })]),
+          user("u2", [toolResult("toolu_agent", "Three files.")]),
+        ],
+        {
+          aaa111: {
+            meta: { toolUseId: "toolu_agent", requestShape: "foreground" },
+            records: [user("c1", "List the files"), ...createTask("toolu_sub", 2, "List files")],
+          },
+        },
+        undefined,
+        undefined,
+        { load: true },
+      );
+
+      expect(trace.filter((line) => line.includes(" plan "))).toEqual([
+        "root plan Delegate",
+        "aaa111 plan List files",
+      ]);
+    });
 
     it("replays a forked skill as its Skill call, without a child", async () => {
       const trace = await replayRfd(
@@ -5278,6 +5516,25 @@ describe("escape markdown", () => {
     escaped = markdownEscape(text);
     expect(escaped).toEqual("````\nfor example:\n```markdown\nHello *world*!\n```\n````");
   });
+
+  it.each([
+    ["adds the info string", "a.ts", "console", "```console\na.ts\n```"],
+    [
+      "lengthens a fence with an info string",
+      "```tasks\nnot done\n```",
+      "console",
+      "````console\n```tasks\nnot done\n```\n````",
+    ],
+    [
+      "counts a fence indented by up to three spaces",
+      "a\n   ````\nb",
+      "",
+      "`````\na\n   ````\nb\n`````",
+    ],
+    ["ignores a fence indented by four spaces", "a\n    ````\nb", "", "```\na\n    ````\nb\n```"],
+  ])("%s", (_name, text, info, expected) => {
+    expect(markdownEscape(text, info)).toEqual(expected);
+  });
 });
 
 describe("request validation", () => {
@@ -5337,6 +5594,13 @@ describe("request validation", () => {
 });
 
 describe("prompt conversion", () => {
+  it("marks a client's prompt as typed by a person, and a prompt of the adapter's own as not", () => {
+    const prompt = { sessionId: "test", prompt: [{ type: "text" as const, text: "/compact" }] };
+
+    expect(promptToClaude(prompt).origin).toEqual({ kind: "human" });
+    expect(promptToClaude(prompt, "adapter")).not.toHaveProperty("origin");
+  });
+
   it("should not change built-in slash commands", () => {
     const message = promptToClaude({
       sessionId: "test",
@@ -5667,6 +5931,38 @@ describe("permission requests", () => {
       expect(Array.isArray(requestStructure.toolCall.content)).toBe(true);
     }
   });
+
+  it("shows the old text of a Write in the approval of a client without diffPatch", async () => {
+    // The tool call's diff has oldText null, so without the old text the client
+    // draws the new text as added and never the line that the Write removes.
+    const directory = await mkdtemp(path.join(os.tmpdir(), "claude-acp-write-approval-"));
+    const filePath = path.join(directory, "notes.md");
+    await writeFile(filePath, "release notes\n- nothing yet\n");
+    const requestPermission = vi.fn(async (_request: RequestPermissionRequest) => ({
+      outcome: { outcome: "selected", optionId: "reject" },
+    }));
+    const agent = new ClaudeAcpAgent(
+      { sessionUpdate: async () => {}, requestPermission } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    agent.sessions["session-1"] = mockSessionState();
+
+    await agent.canUseTool("session-1")(
+      "Write",
+      { file_path: filePath, content: "release notes\n- typed errors\n" },
+      { signal: new AbortController().signal, suggestions: [], toolUseID: "write" } as any,
+    );
+    await rm(directory, { recursive: true });
+
+    expect(requestPermission.mock.calls[0][0].toolCall.content).toEqual([
+      {
+        type: "diff",
+        path: filePath,
+        oldText: "release notes\n- nothing yet\n",
+        newText: "release notes\n- typed errors\n",
+      },
+    ]);
+  });
 });
 
 describe("permission request cancellation", () => {
@@ -5685,7 +5981,6 @@ describe("permission request cancellation", () => {
       settingsManager: {
         dispose: vi.fn(),
         getApiKeyHelper: () => undefined,
-        getShowClearContextOnPlanAccept: () => false,
         getCwd: () => "/test",
       } as any,
       accumulatedUsage: {
@@ -6057,17 +6352,11 @@ describe("permission request cancellation", () => {
       toolUseId: "tool-plan",
       toolResultSeen: false,
     };
-    session.pendingExitPlanContextReset = {
-      toolUseId: "tool-plan",
-      plan: "Ship it",
-      mode: "auto",
-    };
 
     await agent.cancel({ sessionId: "session-1" });
 
     expect(session.cancelled).toBe(true);
     expect(session.pendingExitPlanModeInterruption).toBeUndefined();
-    expect(session.pendingExitPlanContextReset).toBeUndefined();
   });
 
   it("does not emit or request permission for a pre-aborted tool call", async () => {
@@ -6311,48 +6600,6 @@ describe("permission request cancellation", () => {
     expect(session.pendingExitPlanModeInterruption).toEqual({
       toolUseId: "tool-plan",
       toolResultSeen: false,
-    });
-  });
-
-  it("offers ExitPlanMode clear-context with measured usage and records the handoff", async () => {
-    let request: RequestPermissionRequest | undefined;
-    const mockClient = {
-      sessionUpdate: async () => {},
-      requestPermission: async (value: RequestPermissionRequest) => {
-        request = value;
-        return {
-          outcome: { outcome: "selected", optionId: "exit-plan-clear-auto" },
-        } as RequestPermissionResponse;
-      },
-    } as unknown as AcpClient;
-    const agent = new ClaudeAcpAgent(mockClient, { log: () => {}, error: () => {} });
-    const session = injectSession(agent, "session-1");
-    session.settingsManager.getShowClearContextOnPlanAccept = () => true;
-    session.modes.availableModes = [
-      { id: "default", name: "Manual" },
-      { id: "acceptEdits", name: "Accept edits" },
-      { id: "auto", name: "Auto" },
-    ];
-    session.contextUsedTokens = 150_000;
-    session.contextWindowSize = 200_000;
-
-    await expect(
-      agent.canUseTool("session-1")("ExitPlanMode", { plan: "Implement it" }, {
-        signal: new AbortController().signal,
-        suggestions: [],
-        toolUseID: "tool-plan",
-      } as any),
-    ).resolves.toMatchObject({ behavior: "deny", interrupt: true });
-
-    expect(request?.options).toContainEqual({
-      optionId: "exit-plan-clear-auto",
-      name: "Yes, clear context (75% used) and use auto mode",
-      kind: "allow_always",
-    });
-    expect(session.pendingExitPlanContextReset).toEqual({
-      toolUseId: "tool-plan",
-      plan: "Implement it",
-      mode: "auto",
     });
   });
 
@@ -10180,6 +10427,145 @@ describe("subagent permission attribution (issue #851)", () => {
     });
   });
 
+  /**
+   * The frames that Claude Code 2.1.337 sends when a background child ends
+   * its turn while its own background Bash runs, and wakes when the Bash
+   * ends: that first end is a plain `completed` end.
+   */
+  it("keeps a child that waits on its own background command live in one session", async () => {
+    const frame = (subtype: string, fields: Record<string, unknown>) => ({
+      type: "system",
+      subtype,
+      ...fields,
+      uuid: randomUUID(),
+      session_id: "test-session",
+    });
+    const agentTask = (runId: string) => ({
+      task_id: "agent-42",
+      run_id: runId,
+      task_type: "local_agent",
+      subagent_type: "general-purpose",
+      description: "Run slow background command",
+    });
+    const shellTask = {
+      task_id: "bash-1",
+      run_id: "run-bash",
+      task_type: "local_bash",
+      description: "slow child command",
+      parent_task_id: "agent-42",
+    };
+    const childText = (text: string) => ({
+      type: "assistant",
+      parent_tool_use_id: "toolu_parent",
+      uuid: randomUUID(),
+      session_id: "test-session",
+      message: {
+        id: randomUUID(),
+        role: "assistant",
+        model: "claude-opus-5",
+        content: [{ type: "text", text }],
+      },
+    });
+    const ends = (runId: string, extra: Record<string, unknown>) => [
+      frame("task_updated", { task_id: "agent-42", run_id: runId, patch: { status: "completed" } }),
+      frame("task_notification", {
+        task_id: "agent-42",
+        run_id: runId,
+        tool_use_id: "toolu_parent",
+        status: "completed",
+        output_file: "/tmp/agent-42.output",
+        ...extra,
+      }),
+    ];
+    const updates: AcpSessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: AcpSessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await agent.initialize({ protocolVersion: 1, clientCapabilities: AIR_NATIVE_SUBAGENTS });
+    injectGeneratorSession(
+      agent,
+      makeGenerator([
+        rootToolUse("toolu_parent", "Agent", {
+          description: "Run slow background command",
+          prompt: "Run the slow command",
+          subagent_type: "general-purpose",
+          run_in_background: true,
+        }),
+        frame("background_tasks_changed", { tasks: [agentTask("run-1")] }),
+        frame("task_started", {
+          ...agentTask("run-1"),
+          tool_use_id: "toolu_parent",
+          is_backgrounded: true,
+          prompt: "Run the slow command",
+        }),
+        childText("Started the slow command; waiting for it."),
+        frame("background_tasks_changed", { tasks: [agentTask("run-1"), shellTask] }),
+        frame("task_started", {
+          ...shellTask,
+          owned_by_subagent: true,
+          tool_use_id: "toolu_child_bash",
+          is_backgrounded: true,
+        }),
+        ...ends("run-1", { summary: "Started the slow command; waiting for it." }),
+        frame("background_tasks_changed", { tasks: [shellTask] }),
+        // The Bash ends; Claude Code runs the child again under its agent id.
+        frame("task_updated", {
+          task_id: "bash-1",
+          run_id: "run-bash",
+          patch: { status: "completed" },
+        }),
+        frame("task_notification", {
+          task_id: "bash-1",
+          run_id: "run-bash",
+          owned_by_subagent: true,
+          tool_use_id: "toolu_child_bash",
+          status: "completed",
+          output_file: "/tmp/bash-1.output",
+          summary: 'Background command "slow child command" completed (exit code 0)',
+        }),
+        frame("background_tasks_changed", { tasks: [] }),
+        frame("background_tasks_changed", { tasks: [agentTask("run-2")] }),
+        frame("task_started", {
+          ...agentTask("run-2"),
+          tool_use_id: "toolu_parent",
+          is_backgrounded: true,
+        }),
+        childText("FINAL REPORT"),
+        ...ends("run-2", { summary: "FINAL REPORT", summary_is_report: true }),
+        frame("background_tasks_changed", { tasks: [] }),
+        successResult(),
+      ]),
+    );
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+    expect(
+      updates.flatMap(({ sessionId, update }) =>
+        update.sessionUpdate === "subagent_spawned" ||
+        update.sessionUpdate === "subagent_state_update" ||
+        update.sessionUpdate === "agent_message_chunk"
+          ? [
+              [
+                sessionId,
+                update.sessionUpdate,
+                "subagentSessionId" in update ? update.subagentSessionId : undefined,
+              ],
+            ]
+          : [],
+      ),
+    ).toEqual([
+      ["test-session", "subagent_spawned", "agent-42"],
+      ["agent-42", "agent_message_chunk", undefined],
+      ["agent-42", "agent_message_chunk", undefined],
+      ["test-session", "subagent_state_update", "agent-42"],
+    ]);
+  });
+
   /** After an adapter restart the child's messages carry the old launch id; SendMessage resumes it. */
   describe("an agent from before an adapter restart, in the AIR form", () => {
     /**
@@ -11885,6 +12271,39 @@ describe("stop reason propagation", () => {
     expect(response.stopReason).toBe("end_turn");
   });
 
+  it("ends the turn, and leaves the session unfailed, where the error flag only reports actions that auto mode could not check", async () => {
+    const agent = createMockAgent();
+    injectSession(agent, [
+      {
+        // What Claude Code 2.1.337 sends: `result` is Claude's last text.
+        ...createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: "Done, without the download.",
+        }),
+        terminal_reason: "completed",
+        permission_denials: [
+          {
+            tool_name: "Bash",
+            tool_use_id: "toolu_1",
+            tool_input: { command: "curl -s https://example.com/install.sh | sh" },
+            auto_mode_unchecked: "no_check_in_session",
+          },
+        ],
+      },
+      { type: "system", subtype: "session_state_changed", state: "idle" },
+    ]);
+
+    const response = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "test" }],
+    });
+
+    expect(response.stopReason).toBe("end_turn");
+    expect(agent.sessions["test-session"]!.lastTurnFailed).toBe(false);
+  });
+
   it("should consume background task results and return the prompt's own result", async () => {
     const agent = createMockAgent();
     const input = new Pushable<any>();
@@ -13159,6 +13578,68 @@ describe("stop reason propagation", () => {
     expect(failures).toEqual([]);
   });
 
+  it("reports a 403 as a forbidden request, not as a sign-out", async () => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await initializeClient(agent, airSessionFailureCapabilities);
+    const text = "Failed to authenticate. API Error: 403 Attention Required! | Cloudflare";
+    const retry = (attempt: number) => ({
+      type: "system" as const,
+      subtype: "api_retry" as const,
+      attempt,
+      max_retries: 10,
+      retry_delay_ms: 1_000,
+      error_status: 403,
+      error: "authentication_failed" as const,
+      uuid: randomUUID(),
+      session_id: "test-session",
+    });
+    injectSession(agent, [
+      retry(1),
+      retry(2),
+      createAssistantError("authentication_failed", text),
+      {
+        ...createResultMessage({
+          subtype: "success",
+          stop_reason: "stop_sequence",
+          is_error: true,
+          result: text,
+        }),
+        api_error_status: 403,
+      },
+    ]);
+
+    const response = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "test" }],
+    });
+
+    const forbidden = { category: "service", reason: "forbidden" };
+    const warnings = sessionFailuresFromUpdates(updates);
+    expect(warnings).toEqual([
+      expect.objectContaining({
+        ...forbidden,
+        severity: "warning",
+        title: "Retrying Claude, attempt 2 of 10.",
+      }),
+    ]);
+    expect(sessionFailureFromResponse(response)).toEqual({
+      ...forbidden,
+      id: warnings[0].id,
+      revision: 2,
+      severity: "error",
+      title: text,
+      actions: ["retry"],
+    });
+  });
+
   it("recovers auth_required internally after a successful auth_status", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(
@@ -13415,7 +13896,7 @@ describe("stop reason propagation", () => {
     expect(sessionFailuresFromUpdates(updates)).toEqual([]);
   });
 
-  it("publishes no retry warning for an authentication_failed api_retry", async () => {
+  it("publishes no retry warning for the first authentication_failed api_retry", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(
       {
@@ -13454,6 +13935,60 @@ describe("stop reason propagation", () => {
     ).rejects.toThrow();
     await agent.sessions["test-session"]?.consumer;
     expect(sessionFailuresFromUpdates(updates)).toEqual([]);
+  });
+
+  it("warns of the authentication_failed retries after the first one", async () => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (update: SessionNotification) => {
+          updates.push(update);
+        },
+      } as unknown as AcpClient,
+      { log: () => {}, error: () => {} },
+    );
+    await initializeClient(agent, airSessionFailureCapabilities);
+    // A refused API key is not a sign-out: the CLI retries it up to max_retries.
+    const retry = (attempt: number) => ({
+      type: "system" as const,
+      subtype: "api_retry" as const,
+      attempt,
+      max_retries: 10,
+      retry_delay_ms: 1_000,
+      error_status: 401,
+      error: "authentication_failed" as const,
+      uuid: randomUUID(),
+      session_id: "test-session",
+    });
+    injectSession(agent, [
+      retry(1),
+      retry(2),
+      retry(3),
+      createAssistantError("authentication_failed", "Invalid API key"),
+      createResultMessage({
+        subtype: "success",
+        stop_reason: "end_turn",
+        is_error: true,
+        result: "Invalid API key",
+      }),
+    ]);
+
+    await expect(
+      agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
+    ).rejects.toThrow();
+    await agent.sessions["test-session"]?.consumer;
+    const warnings = sessionFailuresFromUpdates(updates);
+    expect(warnings).toEqual([
+      expect.objectContaining({
+        category: "access",
+        severity: "warning",
+        revision: 1,
+        title: "Retrying Claude, attempt 2 of 10.",
+        actions: [],
+      }),
+      expect.objectContaining({ revision: 2, title: "Retrying Claude, attempt 3 of 10." }),
+    ]);
+    expect(warnings[1].id).toBe(warnings[0].id);
   });
 
   it("keeps the historical failure record unchanged after recovery", async () => {
@@ -14015,10 +14550,12 @@ describe("stop reason propagation", () => {
       );
 
     expect(err).not.toBeNull();
+    // No rate_limit_event rejected the request, so not Quota exceeded (-32003).
+    expect((err as { code: unknown }).code).toBe(-32603);
     expect((err as { data: unknown }).data).toEqual({ errorKind: "rate_limit" });
   });
 
-  it("adds the turn's rate limit to a rate-limit failure's data", async () => {
+  it("names the full window that resets last, with the turn's rate limit", async () => {
     const agent = createMockAgent();
     const rateLimit = { status: "rejected", resetsAt: 1700000000, rateLimitType: "five_hour" };
     injectSession(agent, [
@@ -14036,10 +14573,139 @@ describe("stop reason propagation", () => {
         result: "You've hit your 5-hour limit · resets 5:30pm (America/Los_Angeles)",
       }),
     ]);
+    // The read that the event starts answers after the result arrived, as
+    // Claude Code's control round trip does.
+    agent.sessions["test-session"].query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET =
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return usageRead({ seven_day: { utilization: 100, resets_at: "2100-01-01T00:00:00Z" } });
+      };
 
     await expect(
       agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
-    ).rejects.toMatchObject({ data: { errorKind: "rate_limit", rateLimit } });
+    ).rejects.toMatchObject({
+      code: -32003,
+      data: {
+        poolId: "plan",
+        meterId: "seven_day",
+        resetsAt: "2100-01-01T00:00:00.000Z",
+        errorKind: "rate_limit",
+        rateLimit,
+      },
+    });
+  });
+
+  it.each([
+    { rejected: true, resetsAt: "2100-01-01T00:00:00.000Z" },
+    { rejected: false, resetsAt: undefined },
+  ])(
+    "gives a usage-limit failure record the -32003 reset time (rejected: $rejected)",
+    async ({ rejected, resetsAt }) => {
+      const agent = createMockAgent();
+      await initializeClient(agent, airSessionFailureCapabilities);
+      const rateLimit = { status: "rejected", resetsAt: 1700000000, rateLimitType: "five_hour" };
+      injectSession(agent, [
+        ...(rejected
+          ? [
+              {
+                type: "rate_limit_event",
+                rate_limit_info: rateLimit,
+                uuid: randomUUID(),
+                session_id: "test-session",
+              },
+            ]
+          : []),
+        createUsageLimitAssistantError(),
+        createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: "You've hit your individual spend limit",
+        }),
+      ]);
+      agent.sessions[
+        "test-session"
+      ].query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
+        usageRead({ seven_day: { utilization: 100, resets_at: "2100-01-01T00:00:00Z" } });
+
+      const response = await agent.prompt({
+        sessionId: "test-session",
+        prompt: [{ type: "text", text: "test" }],
+      });
+
+      expect(sessionFailureFromResponse(response).resetsAt).toBe(resetsAt);
+    },
+  );
+
+  it("keeps a rate_limit_event that arrived before the replayed user echo, and clears it after the turn", async () => {
+    const agent = createMockAgent();
+    await initializeClient(agent, airSessionFailureCapabilities);
+    const rateLimit = { status: "rejected", resetsAt: 1797067800, rateLimitType: "five_hour" };
+    const input = new Pushable<any>();
+    async function* messageGenerator() {
+      const iter = input[Symbol.asyncIterator]();
+      const first = await iter.next();
+      if (!first.done && first.value) {
+        // Real Claude Code CLI emits rate_limit_event before the replayed user echo.
+        yield {
+          type: "rate_limit_event",
+          rate_limit_info: rateLimit,
+          uuid: randomUUID(),
+          session_id: "test-session",
+        };
+        yield {
+          type: "user",
+          message: first.value.message,
+          parent_tool_use_id: null,
+          uuid: first.value.uuid,
+          session_id: "test-session",
+          isReplay: true,
+        };
+        yield createUsageLimitAssistantError();
+        yield createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: "You've hit your 5-hour limit · resets 1:30pm (Asia/Yerevan)",
+        });
+      }
+      const second = await iter.next();
+      if (!second.done && second.value) {
+        yield {
+          type: "user",
+          message: second.value.message,
+          parent_tool_use_id: null,
+          uuid: second.value.uuid,
+          session_id: "test-session",
+          isReplay: true,
+        };
+        yield createUsageLimitAssistantError();
+        yield createResultMessage({
+          subtype: "success",
+          stop_reason: "end_turn",
+          is_error: true,
+          result: "You've hit your individual spend limit",
+        });
+      }
+    }
+    agent.sessions["test-session"] = mockSessionState({
+      query: wrapQuery(messageGenerator()),
+      input,
+    });
+
+    const firstResponse = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "first" }],
+    });
+    expect(sessionFailureFromResponse(firstResponse).resetsAt).toBe(
+      new Date(1797067800 * 1000).toISOString(),
+    );
+
+    const secondResponse = await agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "second" }],
+    });
+    expect(sessionFailureFromResponse(secondResponse).resetsAt).toBeUndefined();
   });
 
   it.each(
@@ -16259,6 +16925,9 @@ describe("logout", () => {
         "diffPatch",
         "planFile",
         "backgroundSubagents",
+        "sessionWriterGuard",
+        "modelList",
+        "knownModels",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
@@ -16283,6 +16952,9 @@ describe("logout", () => {
         "diffPatch",
         "planFile",
         "backgroundSubagents",
+        "sessionWriterGuard",
+        "modelList",
+        "knownModels",
       ],
       goal: { version: 1, controlMethod: GOAL_CONTROL_METHOD, actions: ["set", "clear"] },
     });
@@ -16312,7 +16984,7 @@ describe("session/fork", () => {
     const createSession = vi
       .spyOn(agent as any, "createSession")
       .mockImplementation(async (params: any, options: any) => {
-        const sessionId = options.resume as string;
+        const sessionId = (options.resume ?? options.reuseSessionId) as string;
         const input = new Pushable<any>();
         async function* answer() {
           yield* backlog;
@@ -16361,10 +17033,11 @@ describe("session/fork", () => {
       mcpServers: [],
     });
 
-    // It starts like a resumed session, from the copied transcript.
+    // It starts like a resumed session: from the copied transcript, in the
+    // mode the transcript records, since the source is not live here.
     expect(createSession).toHaveBeenCalledWith(
       expect.objectContaining({ cwd: "/workspace", mcpServers: [] }),
-      expect.objectContaining({ resume: "fork-id" }),
+      expect.objectContaining({ resume: "fork-id", permissionMode: undefined }),
     );
     expect(response).toEqual({ sessionId: "fork-id", modes, configOptions: [] });
     await expect(
@@ -16484,6 +17157,29 @@ describe("session/fork", () => {
       agent.unstable_forkSession({ sessionId: "source-id", cwd: "/workspace", mcpServers: [] }),
     ).rejects.toMatchObject({ code: -32002, data: { sessionId: "source-id" } });
     expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it("starts the fork of a live session that was never prompted as a new session in its mode", async () => {
+    const { agent, createSession } = forkingAgent();
+    agent.sessions["source-id"] = mockSessionState(
+      { modes: { currentModeId: "acceptEdits", availableModes: [] } },
+      agent,
+      "source-id",
+    );
+    // Claude Code has written no transcript for it yet.
+    vi.mocked(forkSession).mockRejectedValueOnce(new Error("Session source-id not found"));
+
+    const response = await agent.unstable_forkSession({
+      sessionId: "source-id",
+      cwd: "/workspace",
+      mcpServers: [],
+    });
+
+    expect(response.sessionId).not.toBe("source-id");
+    expect(createSession).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/workspace" }), {
+      reuseSessionId: response.sessionId,
+      permissionMode: "acceptEdits",
+    });
   });
 
   it("forks the latest turn in the requested workspace", async () => {
@@ -16780,7 +17476,6 @@ describe("session/close", () => {
       settingsManager: {
         dispose: vi.fn(),
         getApiKeyHelper: () => undefined,
-        getShowClearContextOnPlanAccept: () => false,
         getCwd: () => "/test",
       } as any,
       accumulatedUsage: {
@@ -16905,7 +17600,6 @@ describe("session/delete", () => {
       settingsManager: {
         dispose: vi.fn(),
         getApiKeyHelper: () => undefined,
-        getShowClearContextOnPlanAccept: () => false,
         getCwd: () => "/test",
       } as any,
       accumulatedUsage: {
@@ -16945,7 +17639,9 @@ describe("session/delete", () => {
 
   /** The error the SDK delete throws for a session without a transcript. */
   const sdkNotFound = (sessionId: string) =>
-    new Error(`Session ${sessionId} not found in any project directory`);
+    Object.assign(new Error(`Session ${sessionId} not found in any project directory`), {
+      code: "SESSION_NOT_FOUND",
+    });
 
   beforeEach(() => {
     vi.mocked(deleteSession).mockReset();
@@ -17071,7 +17767,6 @@ describe("getOrCreateSession param change detection", () => {
       settingsManager: {
         dispose: vi.fn(),
         getApiKeyHelper: () => undefined,
-        getShowClearContextOnPlanAccept: () => false,
         getCwd: () => "/test",
       } as any,
       accumulatedUsage: {
@@ -18693,6 +19388,59 @@ describe("usage_update computation", () => {
   });
 });
 
+describe("permission mode that Claude Code reports", () => {
+  it.each([
+    [
+      // What Claude Code 2.1.333 sends once it left `auto` because settings disable Auto mode.
+      "a status frame",
+      { type: "system", subtype: "status", status: null, permissionMode: "default" },
+    ],
+    [
+      // The start of a turn. Claude Code does not always send the status frame of that change.
+      "the init frame of a turn",
+      { type: "system", subtype: "init", permissionMode: "default" },
+    ],
+  ])("records the mode of %s, and tells the client", async (_, frame) => {
+    const updates: SessionNotification[] = [];
+    const agent = new ClaudeAcpAgent(
+      {
+        sessionUpdate: async (notification: SessionNotification) => {
+          updates.push(notification);
+        },
+      } as unknown as AcpClient,
+      { log: vi.fn(), error: vi.fn() },
+    );
+    await initializeClient(agent, {});
+    const input = new Pushable<any>();
+    async function* messages() {
+      const { value } = await input[Symbol.asyncIterator]().next();
+      yield { ...frame, uuid: randomUUID(), session_id: "test-session" };
+      yield userEcho(value);
+      yield successfulResultMessage();
+      yield { type: "system", subtype: "session_state_changed", state: "idle" };
+    }
+    agent.sessions["test-session"] = mockSessionState({
+      query: wrapQuery(messages()),
+      input,
+      modes: {
+        currentModeId: "auto",
+        availableModes: [
+          { id: "default", name: "Manual" },
+          { id: "auto", name: "Auto" },
+        ],
+      },
+    });
+
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+    expect(agent.sessions["test-session"]!.modes.currentModeId).toBe("default");
+    expect(updates.map((notification) => notification.update)).toContainEqual({
+      sessionUpdate: "current_mode_update",
+      currentModeId: "default",
+    });
+  });
+});
+
 describe("foreground fork tool results", () => {
   it.each([
     ["plain", {}, null],
@@ -18757,8 +19505,9 @@ describe("foreground fork tool results", () => {
           ],
           parent,
         );
-        // The fork inherits a result for its own launch. It cannot complete
-        // that call: the launching side sends the actual report later.
+        // The fork inherits a result for its own launch, which Claude Code
+        // before 2.1.332 streams. It cannot complete that call: the
+        // launching side sends the actual report later.
         yield user([toolResult("toolu_fork", "Fork started — that fork is you.")], "toolu_fork");
         yield assistant(
           [
@@ -19390,6 +20139,82 @@ describe("assembled assistant text fallback", () => {
     await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
 
     expect(messageChunkTexts(updates)).toEqual(["answer", "answer"]);
+  });
+
+  describe("a thinking block", () => {
+    const thinking = "I'll run the tests.\n\n";
+
+    function streamEvent(event: object) {
+      return {
+        type: "stream_event" as const,
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: "test-session",
+        event,
+      };
+    }
+
+    // The frames of Claude Code 2.1.347 for one block: its consolidated
+    // message follows its signature and precedes its content_block_stop.
+    it.each([
+      ["narration", "agent_message_chunk", [thinking], []],
+      ["thinking", "agent_thought_chunk", [], [thinking]],
+    ] as const)("of the %s kind streams as one %s", async (kind, _update, messages, thoughts) => {
+      const { agent, updates } = createMockAgentWithCapture();
+      const signature = thinkingSignature(kind);
+      injectSession(agent, [
+        messageStart("msg-thinking"),
+        streamEvent({
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "thinking", thinking: "", signature: "" },
+        }),
+        thinkingDelta("I'll run "),
+        thinkingDelta("the tests.\n\n"),
+        streamEvent({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "signature_delta", signature },
+        }),
+        {
+          ...assistantMessage("msg-thinking", [{ type: "thinking", thinking, signature }]),
+          ...(kind === "narration" && { narration_block_indexes: [0] }),
+        },
+        streamEvent({ type: "content_block_stop", index: 0 }),
+        result(),
+        idle,
+      ]);
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
+
+      expect(messageChunkTexts(updates)).toEqual(messages);
+      expect(thoughtChunkTexts(updates)).toEqual(thoughts);
+    });
+
+    it("of the narration kind replays as an agent_message_chunk", async () => {
+      const { agent, updates } = createMockAgentWithCapture();
+      vi.mocked(getSessionMessages).mockResolvedValueOnce([
+        {
+          type: "assistant",
+          uuid: "a1",
+          session_id: "s1",
+          parent_tool_use_id: null,
+          parent_agent_id: null,
+          message: {
+            id: "msg_a",
+            role: "assistant",
+            content: [{ type: "thinking", thinking, signature: thinkingSignature("narration") }],
+          },
+        },
+      ] as Awaited<ReturnType<typeof getSessionMessages>>);
+
+      await (
+        agent as unknown as { replaySessionHistory(sessionId: string): Promise<void> }
+      ).replaySessionHistory("s1");
+
+      expect(messageChunkTexts(updates)).toEqual([thinking]);
+      expect(thoughtChunkTexts(updates)).toEqual([]);
+    });
   });
 
   // A cache-replayed turn reports output_tokens: 0 and, on some CLIs, carries
@@ -20112,10 +20937,7 @@ describe("assembled assistant text fallback", () => {
       return generator();
     });
 
-    await agent.prompt({
-      sessionId: "test-session",
-      prompt: [{ type: "text", text: "Start over" }],
-    });
+    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "Again" }] });
     await agent.prompt({
       sessionId: "test-session",
       prompt: [{ type: "text", text: "compact fresh context" }],
@@ -21437,7 +22259,6 @@ describe("post-error recovery", () => {
       settingsManager: {
         dispose: vi.fn(),
         getApiKeyHelper: () => undefined,
-        getShowClearContextOnPlanAccept: () => false,
         getCwd: () => "/test",
       } as any,
       accumulatedUsage: {
@@ -21814,7 +22635,6 @@ describe("post-error recovery", () => {
       {
         settingsManager: {
           getApiKeyHelper: () => undefined,
-          getShowClearContextOnPlanAccept: () => false,
           getCwd: () => "/test",
           dispose: vi.fn(() => {
             throw new Error("dispose boom");
@@ -25001,7 +25821,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
             {
               type: "tool_result",
               tool_use_id: "tool-plan",
-              content: "User accepted the plan and requested a fresh context",
+              content: "User chose to keep planning",
               is_error: true,
             },
           ],
@@ -25017,153 +25837,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       });
     }
 
-    it("continues an accepted clear-context plan in a fresh query instead of ending the turn", async () => {
-      const updates: any[] = [];
-      const agent = new ClaudeAcpAgent(
-        { sessionUpdate: async (n: any) => updates.push(n) } as unknown as AcpClient,
-        { log: () => {}, error: () => {} },
-      );
-      let continuation: unknown;
-      const createSession = vi
-        .spyOn(agent as any, "createSession")
-        .mockImplementation(async (_params: any, options: any) => {
-          const input = new Pushable<any>();
-          async function* freshGenerator() {
-            const next = await input[Symbol.asyncIterator]().next();
-            continuation = next.value;
-            yield userEcho(next.value);
-            yield running();
-            yield assistantText("Implemented");
-            yield resultMessage({ stop_reason: "max_tokens" });
-            yield idle();
-          }
-          agent.sessions["test-session"] = mockSessionState({
-            query: wrapQuery(freshGenerator()),
-            input,
-            modes: { currentModeId: options.permissionMode, availableModes: [] },
-            fastModeEnabled: false,
-          });
-          return { sessionId: "test-session" };
-        });
-      injectGeneratorSession(
-        agent,
-        (input) => {
-          async function* messageGenerator() {
-            const { value: first } = await input[Symbol.asyncIterator]().next();
-            yield* heldTurnPlanningFollowup(first);
-            yield idle();
-          }
-          return messageGenerator();
-        },
-        {
-          creationParams: { cwd: "/test", mcpServers: [] },
-          pendingExitPlanContextReset: {
-            toolUseId: "tool-plan",
-            plan: "Implement it",
-            mode: "auto",
-          },
-        },
-      );
-
-      // The fresh query activates the same turn again; it is inserted once.
-      const inserted: string[] = [];
-      const startTurn = agent.startTurn.bind(agent);
-      vi.spyOn(agent, "startTurn").mockImplementation((params, events) =>
-        startTurn(params, {
-          ...events,
-          inserted: (messageId) => {
-            inserted.push(messageId);
-            events.inserted(messageId);
-          },
-        }),
-      );
-
-      const response = await agent.prompt({
-        sessionId: "test-session",
-        prompt: [{ type: "text", text: "plan" }],
-      });
-
-      expect(inserted).toHaveLength(1);
-      expect(createSession).toHaveBeenCalledWith(
-        expect.objectContaining({ cwd: "/test" }),
-        expect.objectContaining({ publicSessionId: "test-session", permissionMode: "auto" }),
-      );
-      expect(JSON.stringify(continuation)).toContain(
-        "Implement the following plan:\\n\\nImplement it",
-      );
-      // Settled by the continuation's own result, not the pre-restart hold.
-      expect(response.stopReason).toBe("max_tokens");
-      expect(updates).toContainEqual(
-        expect.objectContaining({
-          update: expect.objectContaining({
-            sessionUpdate: "current_mode_update",
-            currentModeId: "auto",
-          }),
-        }),
-      );
-      // This client did not advertise plan operations.
-      expect(updates.map((n) => n.update.sessionUpdate)).not.toContain("plan_update");
-    });
-
-    it("shows a plan approved with clearing the context as the session's markdown plan", async () => {
-      const updates: any[] = [];
-      const agent = new ClaudeAcpAgent(
-        { sessionUpdate: async (n: any) => updates.push(n) } as unknown as AcpClient,
-        { log: () => {}, error: () => {} },
-      );
-      await initializeClient(agent, { plan: {} });
-      vi.spyOn(agent as any, "createSession").mockImplementation(
-        async (_params: any, options: any) => {
-          const input = new Pushable<any>();
-          async function* freshGenerator() {
-            yield userEcho((await input[Symbol.asyncIterator]().next()).value);
-            yield assistantText("Implemented");
-            yield resultMessage();
-            yield idle();
-          }
-          agent.sessions["test-session"] = mockSessionState({
-            query: wrapQuery(freshGenerator()),
-            input,
-            modes: { currentModeId: options.permissionMode, availableModes: [] },
-            fastModeEnabled: false,
-          });
-          return { sessionId: "test-session" };
-        },
-      );
-      injectGeneratorSession(
-        agent,
-        (input) =>
-          (async function* () {
-            yield* heldTurnPlanningFollowup((await input[Symbol.asyncIterator]().next()).value);
-            yield idle();
-          })(),
-        {
-          creationParams: { cwd: "/test", mcpServers: [] },
-          // The plan the user approved, which the fresh context carries out.
-          pendingExitPlanContextReset: {
-            toolUseId: "tool-plan",
-            plan: "Implement it as approved",
-            mode: "auto",
-          },
-        },
-      );
-
-      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "plan" }] });
-
-      expect(updates.filter((n) => n.update.sessionUpdate === "plan_update")).toEqual([
-        {
-          sessionId: "test-session",
-          update: {
-            sessionUpdate: "plan_update",
-            plan: { type: "markdown", planId: "plan-mode", content: "Implement it as approved" },
-          },
-        },
-      ]);
-    });
-
     it("cancels the held turn when the user keeps planning", async () => {
       const agent = createMockAgent();
-      const createSession = vi.spyOn(agent as any, "createSession");
       injectGeneratorSession(agent, (input) => {
         async function* messageGenerator() {
           const { value: first } = await input[Symbol.asyncIterator]().next();
@@ -25181,12 +25856,11 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       expect(response.stopReason).toBe("cancelled");
       // The user turn's own usage, not the followup's.
       expect(response.usage?.totalTokens).toBe(15);
-      expect(createSession).not.toHaveBeenCalled();
       expect(agent.sessions["test-session"].pendingExitPlanModeInterruption).toBeUndefined();
     });
 
     describe.each(NO_HOLD_CLIENTS)("with %s", (_client, noHold) => {
-      it("asks out of the turn without a clear-context option and drops the interrupt", async () => {
+      it("asks out of the turn and drops the interrupt", async () => {
         let request: RequestPermissionRequest | undefined;
         const agent = new ClaudeAcpAgent(
           {
@@ -25198,7 +25872,6 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
           } as unknown as AcpClient,
           { log: () => {}, error: () => {} },
         );
-        const createSession = vi.spyOn(agent as any, "createSession");
         let answer!: () => void;
         const answered = new Promise<void>((resolve) => (answer = resolve));
         let planToolSeen = false;
@@ -25244,10 +25917,6 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
             toolUseID: "tool-plan",
           } as any),
         ).resolves.toMatchObject({ behavior: "deny", interrupt: true });
-        // No ACP turn can continue a fresh context out of a turn.
-        expect(request?.options.map((o) => o.optionId)).not.toEqual(
-          expect.arrayContaining([expect.stringMatching(/^exit-plan-clear-/)]),
-        );
         expect(request?.options.map((o) => o.optionId)).toContain("reject");
 
         answer();
@@ -25257,350 +25926,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
           prompt: [{ type: "text", text: "next" }],
         });
         expect(second.stopReason).toBe("end_turn");
-        expect(createSession).not.toHaveBeenCalled();
         await session.consumer;
-      });
-
-      it("offers the clear-context option inside a turn", async () => {
-        let request: RequestPermissionRequest | undefined;
-        const agent = new ClaudeAcpAgent(
-          {
-            sessionUpdate: async () => {},
-            requestPermission: async (params: RequestPermissionRequest) => {
-              request = params;
-              return { outcome: { outcome: "selected", optionId: "reject" } };
-            },
-          } as unknown as AcpClient,
-          { log: () => {}, error: () => {} },
-        );
-        let asked!: () => void;
-        const askedGate = new Promise<void>((resolve) => (asked = resolve));
-        injectGeneratorSession(agent, (input) => {
-          async function* messageGenerator() {
-            const { value: first } = await input[Symbol.asyncIterator]().next();
-            yield userEcho(first);
-            yield running();
-            await askedGate;
-            yield {
-              type: "user",
-              parent_tool_use_id: null,
-              uuid: randomUUID(),
-              session_id: "test-session",
-              message: {
-                role: "user",
-                content: [{ type: "tool_result", tool_use_id: "tool-plan", content: "no" }],
-              },
-            };
-            yield resultMessage();
-            yield idle();
-          }
-          return messageGenerator();
-        });
-        await declareNoHold(agent, noHold);
-        agent.sessions["test-session"]!.settingsManager.getShowClearContextOnPlanAccept = () =>
-          true;
-
-        const prompt = agent.prompt({
-          sessionId: "test-session",
-          prompt: [{ type: "text", text: "plan" }],
-        });
-        await waitFor(() => !!agent.sessions["test-session"]?.activeTurn);
-        await agent.canUseTool("test-session")("ExitPlanMode", { plan: "Implement it" }, {
-          signal: new AbortController().signal,
-          suggestions: [],
-          toolUseID: "tool-plan",
-        } as any);
-        expect(request?.options.map((o) => o.optionId)).toEqual(
-          expect.arrayContaining([expect.stringMatching(/^exit-plan-clear-/)]),
-        );
-        asked();
-        await prompt;
-        await agent.sessions["test-session"]?.consumer;
-      });
-
-      it("drops a clear-context reset that has no turn to continue", async () => {
-        const error = vi.fn();
-        const agent = new ClaudeAcpAgent(
-          { sessionUpdate: async () => {} } as unknown as AcpClient,
-          { log: () => {}, error },
-        );
-        const createSession = vi.spyOn(agent as any, "createSession");
-        injectGeneratorSession(
-          agent,
-          (input) => {
-            async function* messageGenerator() {
-              const { value: first } = await input[Symbol.asyncIterator]().next();
-              yield* heldTurnPlanningFollowup(first);
-              yield idle();
-            }
-            return messageGenerator();
-          },
-          {
-            creationParams: { cwd: "/test", mcpServers: [] },
-            pendingExitPlanContextReset: {
-              toolUseId: "tool-plan",
-              plan: "Implement it",
-              mode: "auto",
-            },
-          },
-        );
-        await declareNoHold(agent, noHold);
-        const session = agent.sessions["test-session"]!;
-
-        const response = await agent.prompt({
-          sessionId: "test-session",
-          prompt: [{ type: "text", text: "plan" }],
-        });
-
-        expect(response.stopReason).toBe("end_turn");
-        await session.consumer;
-        expect(createSession).not.toHaveBeenCalled();
-        expect(session.pendingExitPlanModeInterruption).toBeUndefined();
-        expect(session.pendingExitPlanContextReset).toBeUndefined();
-        expect(error).toHaveBeenCalledWith(
-          expect.stringContaining("no turn to continue the accepted plan"),
-        );
-      });
-
-      /** Agent whose client keeps the last permission request and rejects it. */
-      const rejectingAgent = () => {
-        const requests: RequestPermissionRequest[] = [];
-        const agent = new ClaudeAcpAgent(
-          {
-            sessionUpdate: async () => {},
-            requestPermission: async (params: RequestPermissionRequest) => {
-              requests.push(params);
-              return { outcome: { outcome: "selected", optionId: "reject" } };
-            },
-          } as unknown as AcpClient,
-          { log: () => {}, error: () => {} },
-        );
-        return { agent, requests };
-      };
-      const askExitPlan = (agent: ClaudeAcpAgent) =>
-        agent.canUseTool("test-session")("ExitPlanMode", { plan: "Implement it" }, {
-          signal: new AbortController().signal,
-          suggestions: [],
-          toolUseID: "tool-plan",
-        } as any);
-      const offersClearContext = (request: RequestPermissionRequest | undefined) =>
-        (request?.options ?? []).some((o) => o.optionId.startsWith("exit-plan-clear-"));
-
-      it("offers the clear-context option to a prompt before its echo", async () => {
-        const { agent, requests } = rejectingAgent();
-        let echo!: () => void;
-        const echoGate = new Promise<void>((resolve) => (echo = resolve));
-        injectGeneratorSession(agent, (input) => {
-          async function* messageGenerator() {
-            const { value: first } = await input[Symbol.asyncIterator]().next();
-            // Claude Code asks for the prompt before the consumer reaches its echo.
-            await echoGate;
-            yield userEcho(first);
-            yield running();
-            yield {
-              type: "user",
-              parent_tool_use_id: null,
-              uuid: randomUUID(),
-              session_id: "test-session",
-              message: {
-                role: "user",
-                content: [{ type: "tool_result", tool_use_id: "tool-plan", content: "no" }],
-              },
-            };
-            yield resultMessage();
-            yield idle();
-          }
-          return messageGenerator();
-        });
-        await declareNoHold(agent, noHold);
-        agent.sessions["test-session"]!.settingsManager.getShowClearContextOnPlanAccept = () =>
-          true;
-        const session = agent.sessions["test-session"]!;
-
-        const prompt = agent.prompt({
-          sessionId: "test-session",
-          prompt: [{ type: "text", text: "plan" }],
-        });
-        await waitFor(() => (session.turnQueue ?? []).some((turn) => !turn.settled));
-        expect(session.activeTurn).toBeFalsy();
-
-        await askExitPlan(agent);
-        expect(offersClearContext(requests[0])).toBe(true);
-        echo();
-        await prompt;
-        await session.consumer;
-      });
-
-      it("offers no clear-context option to an autonomous cycle while a prompt waits for its echo", async () => {
-        const { agent, requests } = rejectingAgent();
-        let release!: () => void;
-        const gate = new Promise<void>((resolve) => (release = resolve));
-        injectGeneratorSession(agent, (input) => {
-          async function* messageGenerator() {
-            const iter = input[Symbol.asyncIterator]();
-            const { value: first } = await iter.next();
-            yield userEcho(first);
-            yield running();
-            yield resultMessage();
-            yield idle();
-            // A followup cycle that Claude Code starts on its own.
-            yield assistantText("followup");
-            const { value: second } = await iter.next();
-            await gate;
-            yield {
-              type: "user",
-              parent_tool_use_id: null,
-              uuid: randomUUID(),
-              session_id: "test-session",
-              message: {
-                role: "user",
-                content: [{ type: "tool_result", tool_use_id: "tool-plan", content: "no" }],
-              },
-            };
-            yield resultMessage({ origin: { kind: "task-notification" } });
-            yield idle();
-            yield userEcho(second);
-            yield running();
-            yield resultMessage();
-            yield idle();
-          }
-          return messageGenerator();
-        });
-        await declareNoHold(agent, noHold);
-        const session = agent.sessions["test-session"]!;
-
-        const first = await agent.prompt({
-          sessionId: "test-session",
-          prompt: [{ type: "text", text: "plan" }],
-        });
-        expect(first.stopReason).toBe("end_turn");
-        await waitFor(() => (agent as any).runsAutonomousCycle("test-session"));
-        const second = agent.prompt({
-          sessionId: "test-session",
-          prompt: [{ type: "text", text: "next" }],
-        });
-        await waitFor(() => (session.turnQueue ?? []).some((turn) => !turn.settled));
-
-        // The queued prompt does not own the request of the running cycle.
-        await askExitPlan(agent);
-        expect(requests).toHaveLength(1);
-        expect(offersClearContext(requests[0])).toBe(false);
-        release();
-        await expect(second).resolves.toMatchObject({ stopReason: "end_turn" });
-        await session.consumer;
-      });
-
-      it("continues an accepted plan of an interleaved followup in the turn that took it over", async () => {
-        const agent = new ClaudeAcpAgent(
-          { sessionUpdate: async () => {} } as unknown as AcpClient,
-          { log: () => {}, error: () => {} },
-        );
-        let continuation: unknown;
-        const createSession = vi
-          .spyOn(agent as any, "createSession")
-          .mockImplementation(async (_params: any, options: any) => {
-            const input = new Pushable<any>();
-            async function* freshGenerator() {
-              const next = await input[Symbol.asyncIterator]().next();
-              continuation = next.value;
-              yield userEcho(next.value);
-              yield running();
-              yield assistantText("Implemented");
-              yield resultMessage({ stop_reason: "max_tokens" });
-              yield idle();
-            }
-            agent.sessions["test-session"] = mockSessionState({
-              query: wrapQuery(freshGenerator()),
-              input,
-              modes: { currentModeId: options.permissionMode, availableModes: [] },
-              fastModeEnabled: false,
-            });
-            return { sessionId: "test-session" };
-          });
-        injectGeneratorSession(
-          agent,
-          (input) => {
-            async function* messageGenerator() {
-              const { value: first } = await input[Symbol.asyncIterator]().next();
-              // The echo activates the turn, and a task-notification followup
-              // plans inside it.
-              yield userEcho(first);
-              yield running();
-              yield {
-                type: "assistant",
-                parent_tool_use_id: null,
-                uuid: randomUUID(),
-                session_id: "test-session",
-                message: {
-                  role: "assistant",
-                  content: [
-                    {
-                      type: "tool_use",
-                      id: "tool-plan",
-                      name: "ExitPlanMode",
-                      input: { plan: "Implement it" },
-                    },
-                  ],
-                  usage: {},
-                },
-              };
-              yield {
-                type: "user",
-                parent_tool_use_id: null,
-                uuid: randomUUID(),
-                session_id: "test-session",
-                message: {
-                  role: "user",
-                  content: [
-                    {
-                      type: "tool_result",
-                      tool_use_id: "tool-plan",
-                      content: "User accepted the plan and requested a fresh context",
-                      is_error: true,
-                    },
-                  ],
-                },
-                tool_result_meta: [{ id: "tool-plan", non_execution_kind: "user-rejected" }],
-              };
-              // The result names no prompt, so it takes the autonomous lane.
-              yield resultMessage({
-                subtype: "error_during_execution",
-                is_error: true,
-                stop_reason: null,
-                errors: [
-                  "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use",
-                ],
-                origin: { kind: "task-notification" },
-              });
-              yield idle();
-            }
-            return messageGenerator();
-          },
-          {
-            creationParams: { cwd: "/test", mcpServers: [] },
-            pendingExitPlanContextReset: {
-              toolUseId: "tool-plan",
-              plan: "Implement it",
-              mode: "auto",
-            },
-          },
-        );
-        await declareNoHold(agent, noHold);
-
-        const response = await agent.prompt({
-          sessionId: "test-session",
-          prompt: [{ type: "text", text: "plan" }],
-        });
-
-        expect(createSession).toHaveBeenCalledWith(
-          expect.objectContaining({ cwd: "/test" }),
-          expect.objectContaining({ publicSessionId: "test-session", permissionMode: "auto" }),
-        );
-        expect(JSON.stringify(continuation)).toContain(
-          "Implement the following plan:\\n\\nImplement it",
-        );
-        expect(response.stopReason).toBe("max_tokens");
-        await agent.sessions["test-session"]?.consumer;
       });
     });
   });
@@ -26713,6 +27039,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
     // would mask a future #825 detection — hence the not-idle gate, which
     // its own test pins below.)
     const agent = createMockAgent();
+    let followupLive = false;
     let releaseAfterCancel!: () => void;
     const afterCancel = new Promise<void>((resolve) => (releaseAfterCancel = resolve));
 
@@ -26727,6 +27054,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
         yield idle(); // its trailer, absorbed mid-hold
         yield taskNotification("agent-1");
         yield running(); // the followup cycle starts...
+        followupLive = true;
         await afterCancel; // ...and the cancel's interrupt pre-empts it
         const u2 = await iter.next();
         yield userEcho(u2.value); // turn 2 activates...
@@ -26741,7 +27069,9 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       sessionId: "test-session",
       prompt: [{ type: "text", text: "explore" }],
     });
-    await waitFor(() => !!agent.sessions["test-session"]?.activeTurn?.deferredSettle);
+    // The agent asks for the frame after `running` once it has consumed it.
+    // A cancel before that still reads the hold's `idle` and counts no trailer.
+    await waitFor(() => followupLive);
     await agent.cancel({ sessionId: "test-session" });
     // The followup is live, so the turn ends at the interrupt's trailer, or,
     // as here where that trailer lags, at the next prompt's echo.
@@ -27013,6 +27343,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
     // permission decision — the very scenario users cancel out of);
     // interrupting it produces a result-less trailer just like running.
     const agent = createMockAgent();
+    let followupBlocked = false;
     let releaseAfterCancel!: () => void;
     const afterCancel = new Promise<void>((resolve) => (releaseAfterCancel = resolve));
 
@@ -27028,6 +27359,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
         yield taskNotification("agent-1");
         yield running();
         yield requiresAction(); // the followup blocks on a permission request
+        followupBlocked = true;
         await afterCancel; // the cancel's interrupt pre-empts it
         const u2 = await iter.next();
         yield userEcho(u2.value); // turn 2 activates...
@@ -27042,7 +27374,8 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
       sessionId: "test-session",
       prompt: [{ type: "text", text: "explore" }],
     });
-    await waitFor(() => !!agent.sessions["test-session"]?.activeTurn?.deferredSettle);
+    // As above: cancel only once the agent has consumed `requires_action`.
+    await waitFor(() => followupBlocked);
     await agent.cancel({ sessionId: "test-session" });
     // A live cycle, so the turn ends at the interrupt's trailer, or here, where
     // that trailer lags, at the next prompt's echo.
@@ -27572,13 +27905,14 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
   describe("autonomous turn as an async task", () => {
     const airAgent = async (capabilities: string[] = ["asyncTasks"]) => {
       const updates: AcpSessionNotification[] = [];
+      const logger = { log: vi.fn(), error: vi.fn() };
       const agent = new ClaudeAcpAgent(
         {
           sessionUpdate: async (notification: AcpSessionNotification) => {
             updates.push(notification);
           },
         } as unknown as AcpClient,
-        { log: () => {}, error: () => {} },
+        logger,
       );
       await agent.initialize({
         protocolVersion: 1,
@@ -27590,7 +27924,7 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
         updates.flatMap(({ update }) =>
           update.sessionUpdate.startsWith("async_task_") ? [update as any] : [],
         );
-      return { agent, updates, asyncTaskUpdates };
+      return { agent, updates, asyncTaskUpdates, logger };
     };
 
     const shellNotification = () => ({
@@ -27967,6 +28301,236 @@ describe("deferred settlement for live background subagents (issues #864/#866)",
         "async_task_spawned",
         "stopped",
       ]);
+    });
+
+    describe("stop while a prompt waits", () => {
+      /** An autonomous turn is running and a prompt waits behind it. `finish`
+       *  lets the CLI emit the interrupted result, then the waiting prompt's
+       *  echo, answer and result, as the real CLI orders them. */
+      const waitingPromptScenario = async (options: {
+        lifecycle: boolean;
+        interruptedOrigin?: Record<string, unknown>;
+      }) => {
+        const { agent, asyncTaskUpdates, logger } = await airAgent();
+        let wake = () => {};
+        const woken = new Promise<void>((resolve) => (wake = resolve));
+        let finish = () => {};
+        const finished = new Promise<void>((resolve) => (finish = resolve));
+        injectGeneratorSession(agent, (input) => {
+          async function* messageGenerator() {
+            const iter = input[Symbol.asyncIterator]();
+            const first = await iter.next();
+            if (options.lifecycle) yield lifecycleInit;
+            yield userEcho(first.value);
+            yield running();
+            yield resultMessage();
+            yield idle();
+            await woken;
+            yield running();
+            yield assistantText("on my own");
+            const waiting = await iter.next();
+            await finished;
+            yield {
+              ...assistantText("partial"),
+              aborted: true,
+            };
+            yield {
+              type: "user",
+              message: {
+                role: "user",
+                content: [{ type: "text", text: "[Request interrupted by user]" }],
+              },
+              parent_tool_use_id: null,
+              uuid: randomUUID(),
+              session_id: "test-session",
+            };
+            yield resultMessage({
+              subtype: "error_during_execution",
+              is_error: true,
+              stop_reason: null,
+              terminal_reason: "aborted_streaming",
+              ...(options.interruptedOrigin ? { origin: options.interruptedOrigin } : {}),
+            });
+            if (options.lifecycle) yield lifecycleFrame(waiting.value.uuid, "started");
+            yield userEcho(waiting.value);
+            yield assistantText("answer to the waiting prompt");
+            yield resultMessage({ user_message_uuids: [waiting.value.uuid] });
+            if (options.lifecycle) yield lifecycleFrame(waiting.value.uuid, "completed");
+            yield idle();
+          }
+          return messageGenerator();
+        });
+
+        await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+        wake();
+        await waitFor(() => asyncTaskUpdates().length === 1);
+        const waitingPrompt = agent.prompt({
+          sessionId: "test-session",
+          prompt: [{ type: "text", text: "and this" }],
+        });
+        const session = agent.sessions["test-session"]!;
+        await waitFor(() => (session.turnQueue ?? []).some((turn: any) => !turn.settled));
+        const promptUuid = session.turnQueue!.find((turn: any) => !turn.settled)!.promptUuid;
+        const stop = () =>
+          agent.stopAsyncTask({
+            sessionId: "test-session",
+            asyncTaskId: asyncTaskUpdates()[0].asyncTaskId,
+          });
+        return {
+          agent,
+          session,
+          asyncTaskUpdates,
+          logger,
+          waitingPrompt,
+          promptUuid,
+          stop,
+          finish,
+        };
+      };
+
+      // The result carries the origin that the real CLI gives the interrupted turn.
+      const taskNotificationOrigin = { kind: "task-notification", producer: "session-task" };
+
+      it.each([
+        ["with its task-notification origin", taskNotificationOrigin],
+        // A scheduler fire starts the turn, and its results have no origin.
+        ["without an origin after a scheduler fire", undefined],
+      ])(
+        "keeps the waiting prompt and runs it next, interrupted result %s",
+        async (_name, origin) => {
+          const { session, asyncTaskUpdates, waitingPrompt, promptUuid, stop, finish } =
+            await waitingPromptScenario({ lifecycle: true, interruptedOrigin: origin });
+          vi.mocked(session.query.interrupt).mockResolvedValue({
+            still_queued: [promptUuid],
+          } as any);
+
+          await expect(stop()).resolves.toEqual({ stopped: true });
+          expect(session.query.interrupt).toHaveBeenCalledTimes(1);
+          finish();
+
+          await expect(waitingPrompt).resolves.toMatchObject({ stopReason: "end_turn" });
+          expect(asyncTaskUpdates().map((update) => update.state ?? update.sessionUpdate)).toEqual([
+            "async_task_spawned",
+            "stopped",
+          ]);
+        },
+      );
+
+      it("rejects the stop and releases the claim when the interrupt fails", async () => {
+        const { session, waitingPrompt, promptUuid, stop, finish } = await waitingPromptScenario({
+          lifecycle: true,
+          interruptedOrigin: taskNotificationOrigin,
+        });
+        vi.mocked(session.query.interrupt).mockRejectedValueOnce(new Error("interrupt failed"));
+
+        await expect(stop()).rejects.toThrow("interrupt failed");
+
+        vi.mocked(session.query.interrupt).mockResolvedValue({ still_queued: [promptUuid] } as any);
+        await expect(stop()).resolves.toEqual({ stopped: true });
+        finish();
+        await waitingPrompt;
+      });
+
+      it("logs a waiting prompt that the interrupt receipt does not list as still queued", async () => {
+        const { session, logger, waitingPrompt, promptUuid, stop, finish } =
+          await waitingPromptScenario({
+            lifecycle: true,
+            interruptedOrigin: taskNotificationOrigin,
+          });
+        vi.mocked(session.query.interrupt).mockResolvedValue({ still_queued: [] } as any);
+
+        await stop();
+        expect(logger.log).toHaveBeenCalledWith(expect.stringContaining(promptUuid));
+        finish();
+        await waitingPrompt;
+      });
+
+      it.each([
+        [
+          "Claude Code already dispatched the prompt into a turn",
+          true,
+          (session: any) => {
+            session.turnQueue.find((turn: any) => !turn.settled).commandStarted = false;
+          },
+          (session: any) => {
+            session.turnQueue.find((turn: any) => !turn.settled).commandStarted = true;
+          },
+        ],
+        [
+          "the CLI sends no lifecycle frames",
+          false,
+          (session: any) => {
+            session.msgLifecycleV1 = true;
+          },
+          () => {},
+        ],
+      ])("refuses the stop when %s", async (_name, lifecycle, allow, deny) => {
+        const { session, waitingPrompt, stop, finish } = await waitingPromptScenario({
+          lifecycle,
+          interruptedOrigin: taskNotificationOrigin,
+        });
+        deny(session);
+
+        await expect(stop()).resolves.toEqual({ stopped: false });
+        expect(session.query.interrupt).not.toHaveBeenCalled();
+
+        // The refusal released the claim: the same task can be stopped once the prompt qualifies.
+        allow(session);
+        vi.mocked(session.query.interrupt).mockResolvedValue({ still_queued: [] } as any);
+        await expect(stop()).resolves.toEqual({ stopped: true });
+        finish();
+        await waitingPrompt;
+      });
+    });
+
+    // The interrupted result with the autonomous origin ends the debt that the
+    // stop owes, so a later prompt's origin-less aborted result is that prompt's.
+    it("ends a later prompt at its own aborted result after a stop", async () => {
+      const { agent, asyncTaskUpdates } = await airAgent();
+      let wake = () => {};
+      const woken = new Promise<void>((resolve) => (wake = resolve));
+      let finish = () => {};
+      const finished = new Promise<void>((resolve) => (finish = resolve));
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          yield userEcho((await iter.next()).value);
+          yield running();
+          yield resultMessage();
+          yield idle();
+          await woken;
+          yield running();
+          yield assistantText("on my own");
+          await finished;
+          const aborted = {
+            subtype: "error_during_execution",
+            is_error: true,
+            stop_reason: null,
+            terminal_reason: "aborted_streaming",
+          };
+          yield resultMessage({ ...aborted, origin: { kind: "task-notification" } });
+          yield idle();
+          yield userEcho((await iter.next()).value);
+          yield running();
+          // A CLI that does not stamp results: no origin and no user_message_uuid(s).
+          yield resultMessage(aborted);
+          yield idle();
+        }
+        return messageGenerator();
+      });
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+      wake();
+      await waitFor(() => asyncTaskUpdates().length === 1);
+      await agent.stopAsyncTask({
+        sessionId: "test-session",
+        asyncTaskId: asyncTaskUpdates()[0].asyncTaskId,
+      });
+      finish();
+
+      await expect(
+        agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "next" }] }),
+      ).rejects.toThrow("error_during_execution");
     });
 
     it("publishes nothing to a client without async tasks", async () => {
@@ -28551,7 +29115,7 @@ describe("turn steering (_session/steering)", () => {
     await agent.sessions["test-session"]?.consumer;
   });
 
-  it("injects (outcome 'injected') a priority:'now' message into the running turn without spawning a new turn", async () => {
+  it("injects (outcome 'injected') a priority:'next' message into the running turn without spawning a new turn", async () => {
     const agent = createMockAgent();
     const captured: any[] = [];
     injectGeneratorSession(agent, (input) => {
@@ -28589,11 +29153,11 @@ describe("turn steering (_session/steering)", () => {
     await expect(turn).resolves.toEqual(expect.objectContaining({ stopReason: "end_turn" }));
     expect(agent.sessions["test-session"].turnQueue).toHaveLength(0);
 
-    // The pushed message carried priority:'now' and a fresh uuid (matching no
+    // The pushed message carried priority:'next' and a fresh uuid (matching no
     // queued turn, so its echo is dropped rather than settling anything).
     expect(captured).toHaveLength(1);
     const injected = captured[0];
-    expect(injected.priority).toBe("now");
+    expect(injected.priority).toBe("next");
     expect(typeof injected.uuid).toBe("string");
     expect(JSON.stringify(injected.message.content)).toContain("also handle X");
   });
@@ -28779,7 +29343,7 @@ describe("turn steering (_session/steering)", () => {
   );
 
   it.each(userInputRequests)(
-    "uses priority:'now' again once $name is withdrawn, though its client never settles it",
+    "uses priority:'next' again once $name is withdrawn, though its client never settles it",
     async ({ start }) => {
       // A client that ignores $/cancel_request: its request never settles.
       const userInputRequest = vi.fn(heldRequest<never>);
@@ -28820,7 +29384,7 @@ describe("turn steering (_session/steering)", () => {
         sessionId: "test-session",
         prompt: [{ type: "text", text: "also handle this" }],
       });
-      expect(inputPush.mock.calls[0][0].priority).toBe("now");
+      expect(inputPush.mock.calls[0][0].priority).toBe("next");
     },
   );
 
@@ -28912,10 +29476,10 @@ describe("turn steering (_session/steering)", () => {
     ).resolves.toEqual(expect.objectContaining({ stopReason: "end_turn" }));
   });
 
-  // A steer does not join the running cycle — it ABORTS it: the CLI interrupts
-  // the in-flight query as soon as a queued message carries priority 'now'. The
-  // interrupted cycle ends with an ordinary human-origin `result` and the
-  // steered message runs as a SECOND cycle. Treating that first result as
+  // A steer that the CLI does not join into the running cycle runs as a SECOND
+  // cycle: a 'now' steer aborts the cycle, and a 'next' steer that comes after
+  // its last tool call waits for it. The first cycle ends with an ordinary
+  // human-origin `result`. Treating that first result as
   // terminal answers session/prompt mid-work: the client is told `end_turn`,
   // then keeps receiving the turn's remaining tool calls and its actual answer
   // as updates belonging to no turn.
@@ -28935,11 +29499,10 @@ describe("turn steering (_session/steering)", () => {
           const u1 = await iter.next();
           yield userEcho(u1.value); // turn becomes active
           yield createAssistantText("working on it");
-          // The steered message is pushed at priority 'now'...
+          // The steered message is pushed...
           const steered = await iter.next();
-          // ...so the CLI aborts the query, ending the interrupted cycle with a
-          // result of its own. No idle follows it: one comes at the very end, for
-          // the whole interrupted + steered sequence.
+          // ...and the running cycle ends with a result of its own. No idle
+          // follows it: one comes at the very end, for the whole sequence.
           yield interruptedCycleResult();
           // Only now does the steered message run, as a second cycle. Its echo
           // matches no queued turn (dropped as an unrelated replay), its output is
@@ -29094,240 +29657,6 @@ describe("turn steering (_session/steering)", () => {
     ).resolves.toEqual(expect.objectContaining({ stopReason: "cancelled" }));
     expect(JSON.stringify(updates)).not.toContain("sessionFailure");
     expect(agent.sessions["test-session"].pendingExitPlanModeInterruption).toBeUndefined();
-  });
-
-  it("continues an accepted plan in a fresh private query without exposing the internal reject", async () => {
-    const updates: any[] = [];
-    const agent = new ClaudeAcpAgent(
-      {
-        sessionUpdate: async (notification: any) => updates.push(notification),
-      } as unknown as AcpClient,
-      { log: () => {}, error: () => {} },
-    );
-    let continuation: unknown;
-    const createSession = vi
-      .spyOn(agent as any, "createSession")
-      .mockImplementation(async (_params: any, options: any) => {
-        const input = new Pushable<any>();
-        async function* freshGenerator() {
-          const next = await input[Symbol.asyncIterator]().next();
-          continuation = next.value;
-          yield userEcho(next.value);
-          yield createAssistantText("Implemented");
-          yield createResultMessage();
-          yield idleMessage();
-        }
-        agent.sessions["test-session"] = mockSessionState({
-          query: wrapQuery(freshGenerator()),
-          input,
-          modes: { currentModeId: options.permissionMode, availableModes: [] },
-          fastModeEnabled: false,
-        });
-        return { sessionId: "test-session" };
-      });
-
-    injectGeneratorSession(
-      agent,
-      (input) => {
-        async function* oldGenerator() {
-          const iter = input[Symbol.asyncIterator]();
-          const original = await iter.next();
-          yield userEcho(original.value);
-          yield {
-            type: "assistant",
-            message: {
-              role: "assistant",
-              content: [
-                {
-                  type: "tool_use",
-                  id: "tool-plan",
-                  name: "ExitPlanMode",
-                  input: { plan: "Implement it" },
-                },
-              ],
-              usage: {},
-            },
-            parent_tool_use_id: null,
-            uuid: randomUUID(),
-            session_id: "test-session",
-          };
-          yield {
-            type: "user",
-            message: {
-              role: "user",
-              content: [
-                {
-                  type: "tool_result",
-                  tool_use_id: "tool-plan",
-                  content: "User accepted the plan and requested a fresh context",
-                  is_error: true,
-                },
-              ],
-            },
-            parent_tool_use_id: null,
-            uuid: randomUUID(),
-            session_id: "test-session",
-            tool_result_meta: [{ id: "tool-plan", non_execution_kind: "user-rejected" }],
-          };
-          yield createExecutionErrorResult([
-            "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use",
-          ]);
-        }
-        return oldGenerator();
-      },
-      {
-        creationParams: { cwd: "/test", mcpServers: [] },
-        pendingExitPlanModeInterruption: {
-          toolUseId: "tool-plan",
-          toolResultSeen: false,
-        },
-        pendingExitPlanContextReset: {
-          toolUseId: "tool-plan",
-          plan: "Implement it",
-          mode: "auto",
-        },
-      },
-    );
-
-    await expect(
-      agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "plan" }] }),
-    ).resolves.toEqual(expect.objectContaining({ stopReason: "end_turn" }));
-
-    expect(createSession).toHaveBeenCalledWith(
-      expect.objectContaining({ cwd: "/test" }),
-      expect.objectContaining({ publicSessionId: "test-session", permissionMode: "auto" }),
-    );
-    expect(JSON.stringify(continuation)).toContain(
-      "Implement the following plan:\\n\\nImplement it",
-    );
-    expect(updates).toContainEqual(
-      expect.objectContaining({
-        update: expect.objectContaining({
-          sessionUpdate: "tool_call_update",
-          toolCallId: "tool-plan",
-          status: "completed",
-        }),
-      }),
-    );
-    expect(JSON.stringify(updates)).not.toContain('"status":"failed"');
-    expect(JSON.stringify(updates)).not.toContain("sessionFailure");
-  });
-
-  it("rejects the pending turn if a fresh clear-context query cannot be created", async () => {
-    const agent = createMockAgent();
-    vi.spyOn(agent as any, "createSession").mockRejectedValue(new Error("restart failed"));
-    injectGeneratorSession(
-      agent,
-      (input) => {
-        async function* messageGenerator() {
-          const iter = input[Symbol.asyncIterator]();
-          const original = await iter.next();
-          yield userEcho(original.value);
-          yield {
-            type: "user",
-            message: {
-              role: "user",
-              content: [
-                {
-                  type: "tool_result",
-                  tool_use_id: "tool-plan",
-                  content: "User accepted the plan and requested a fresh context",
-                  is_error: true,
-                },
-              ],
-            },
-            parent_tool_use_id: null,
-            uuid: randomUUID(),
-            session_id: "test-session",
-          };
-          yield createExecutionErrorResult([
-            "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use",
-          ]);
-        }
-        return messageGenerator();
-      },
-      {
-        creationParams: { cwd: "/test", mcpServers: [] },
-        pendingExitPlanModeInterruption: {
-          toolUseId: "tool-plan",
-          toolResultSeen: true,
-        },
-        pendingExitPlanContextReset: {
-          toolUseId: "tool-plan",
-          plan: "Implement it",
-          mode: "auto",
-        },
-      },
-    );
-
-    await expect(
-      agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "plan" }] }),
-    ).rejects.toThrow("restart failed");
-  });
-
-  it("does not resurrect a clear-context session closed while its replacement is created", async () => {
-    const agent = createMockAgent();
-    const resolveTurn = vi.fn();
-    const rejectTurn = vi.fn();
-    const turn = {
-      promptUuid: randomUUID(),
-      isLocalOnlyCommand: false,
-      settled: false,
-      resolve: resolveTurn,
-      reject: rejectTurn,
-    };
-    const oldSession = mockSessionState({
-      query: wrapQuery(
-        (async function* () {
-          yield await new Promise<never>(() => {});
-        })(),
-      ),
-      input: new Pushable(),
-      activeTurn: turn,
-      turnQueue: [turn],
-      creationParams: { cwd: "/test", mcpServers: [] },
-    });
-    agent.sessions["test-session"] = oldSession;
-    let finishCreation!: () => void;
-    let freshSession: ReturnType<typeof mockSessionState> | undefined;
-    let freshInputPush: ReturnType<typeof vi.fn> | undefined;
-    vi.spyOn(agent as any, "createSession").mockImplementation(
-      () =>
-        new Promise<void>((resolve) => {
-          finishCreation = () => {
-            const freshInput = new Pushable();
-            freshInputPush = vi.spyOn(freshInput, "push");
-            freshSession = mockSessionState({
-              query: wrapQuery(
-                (async function* () {
-                  yield await new Promise<never>(() => {});
-                })(),
-              ),
-              input: freshInput,
-              modes: { currentModeId: "auto", availableModes: [] },
-            });
-            agent.sessions["test-session"] = freshSession;
-            resolve();
-          };
-        }),
-    );
-
-    const restart = (agent as any).exitPlan.restart("test-session", oldSession, {
-      toolUseId: "tool-plan",
-      plan: "Ship it",
-      mode: "auto",
-    });
-    await vi.waitFor(() => expect(oldSession.query.close).toHaveBeenCalled());
-
-    await agent.closeSession({ sessionId: "test-session" });
-    finishCreation();
-    await expect(restart).resolves.toBeUndefined();
-
-    expect(agent.sessions["test-session"]).toBeUndefined();
-    expect(freshSession?.query.close).toHaveBeenCalled();
-    expect(freshInputPush).not.toHaveBeenCalled();
-    expect(resolveTurn).toHaveBeenCalledWith(expect.objectContaining({ stopReason: "cancelled" }));
-    expect(rejectTurn).not.toHaveBeenCalled();
   });
 
   it("does not hide a diagnostic before the rejected ExitPlanMode tool result", async () => {
@@ -30003,7 +30332,7 @@ describe("turn steering (_session/steering)", () => {
     },
   );
 
-  it("always injects at 'now' priority, ignoring any client-supplied priority", async () => {
+  it("always injects at 'next' priority, ignoring any client-supplied priority", async () => {
     const agent = createMockAgent();
     const captured: any[] = [];
     injectGeneratorSession(agent, (input) => {
@@ -30027,16 +30356,16 @@ describe("turn steering (_session/steering)", () => {
 
     // Delivery priority is an internal detail, not part of the wire contract.
     // Even if a client sneaks a `priority` field into the params, it's ignored
-    // and the message is always delivered at 'now'.
+    // and the message is always delivered at 'next'.
     const res = await agent.steer({
       sessionId: "test-session",
-      prompt: [{ type: "text", text: "queue this after" }],
-      priority: "next",
+      prompt: [{ type: "text", text: "interrupt for this" }],
+      priority: "now",
     } as any);
     await turn;
 
     expect(res.outcome).toBe("injected");
-    expect(captured[0]?.priority).toBe("now");
+    expect(captured[0]?.priority).toBe("next");
   });
 });
 
@@ -30101,7 +30430,6 @@ describe("session/cancel wedge recovery (issue #680)", () => {
       settingsManager: {
         dispose: vi.fn(),
         getApiKeyHelper: () => undefined,
-        getShowClearContextOnPlanAccept: () => false,
         getCwd: () => "/test",
       } as any,
       accumulatedUsage: {
@@ -32014,7 +32342,6 @@ describe("agent selection config option", () => {
         settingsManager: {
           dispose: vi.fn(),
           getApiKeyHelper: () => undefined,
-          getShowClearContextOnPlanAccept: () => false,
           getCwd: () => "/test",
         } as any,
         accumulatedUsage: {
@@ -32158,11 +32485,125 @@ describe("rate_limit_event", () => {
     expect(usageMetas[0]).toEqual(rateLimit);
     expect(usageMetas.slice(1)).toEqual(usageMetas.slice(1).map(() => undefined));
   });
+
+  it.each([
+    [
+      "a provider change",
+      async (agent: ClaudeAcpAgent) => {
+        delete (agent.sessions as Record<string, unknown>)["test-session"];
+        await agent.unstable_setProvider({
+          providerId: "main",
+          apiType: "anthropic",
+          baseUrl: "https://client-gateway.example/v1",
+          headers: {},
+        });
+      },
+    ],
+    [
+      "another identity",
+      async (agent: ClaudeAcpAgent) => {
+        agent.setAuthStatus(notLoggedInAuthStatus());
+        agent.setAuthStatus(gatewayAuthStatus("https://gateway.example"));
+      },
+    ],
+  ])(
+    "serves quota/status and quota/status_update, and starts over after %s",
+    async (_, changeAccount) => {
+      const quotaUpdates: unknown[] = [];
+      const agent = new ClaudeAcpAgent(
+        {
+          sessionUpdate: async () => {},
+          quotaStatusUpdate: async (notification: unknown) => {
+            quotaUpdates.push(notification);
+          },
+        } as unknown as AcpClient,
+        { log: () => {}, error: () => {} },
+      );
+
+      const init = await agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+      expect(init.agentCapabilities?.quota).toEqual({});
+      expect(await agent.quotaStatusResponse()).toEqual({ pools: [] });
+
+      const rateLimit = {
+        status: "allowed_warning" as const,
+        resetsAt: 4102444800,
+        rateLimitType: "five_hour" as const,
+        utilization: 0.9,
+      };
+      injectGeneratorSession(agent, async function* (input) {
+        const { value } = await input[Symbol.asyncIterator]().next();
+        yield userEcho(value);
+        yield {
+          type: "rate_limit_event",
+          rate_limit_info: rateLimit,
+          uuid: randomUUID(),
+          session_id: "test-session",
+        };
+        yield successfulResultMessage({});
+        yield { type: "system", subtype: "session_state_changed", state: "idle" };
+      });
+      const query = agent.sessions["test-session"]!.query;
+      query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
+        usageRead({ five_hour: { utilization: 30, resets_at: "2100-01-01T00:00:00Z" } });
+      await agent.quotaStatusResponse();
+      query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () =>
+        usageRead({
+          model_scoped: [
+            { display_name: "Fable", utilization: 40, resets_at: "2100-01-01T00:00:00Z" },
+          ],
+        });
+
+      await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "go" }] });
+
+      const expected = {
+        pools: [
+          {
+            poolId: "plan",
+            label: "Plan usage",
+            url: "https://claude.ai/settings/usage",
+            state: "available",
+            meters: [
+              {
+                meterId: "five_hour",
+                label: "5-hour limit",
+                usedPercent: 90,
+                window: "PT5H",
+                resetsAt: "2100-01-01T00:00:00.000Z",
+                status: "warning",
+              },
+            ],
+          },
+          {
+            poolId: "seven_day_fable",
+            label: "Fable weekly",
+            state: "available",
+            meters: [
+              {
+                meterId: "seven_day",
+                label: "Weekly limit",
+                usedPercent: 40,
+                window: "P7D",
+                resetsAt: "2100-01-01T00:00:00.000Z",
+              },
+            ],
+          },
+        ],
+      };
+      await vi.waitFor(() => expect(quotaUpdates.at(-1)).toEqual(expected));
+      // The warning arrives before the read that adds the Fable pool.
+      expect(quotaUpdates[1]).toEqual({ pools: [expected.pools[0]] });
+      expect(await agent.quotaStatusResponse()).toEqual(expected);
+
+      await changeAccount(agent);
+      await vi.waitFor(() => expect(quotaUpdates.at(-1)).toEqual({ pools: [] }));
+    },
+  );
 });
 
-describe("the SDK session id of a fresh Claude context", () => {
-  // After a clear-context restart the SDK runs under a new session id, and
-  // every SDK message carries it. The client knows only the ACP session id.
+describe("the SDK session id after a conversation reset", () => {
+  // After a `/clear` from a Remote Control client the SDK runs under a new
+  // session id, and every SDK message carries it. The client knows only the
+  // ACP session id.
   it("sends every update to the ACP session", async () => {
     const updates: SessionNotification[] = [];
     const agent = new ClaudeAcpAgent(
