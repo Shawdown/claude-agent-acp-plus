@@ -18,6 +18,7 @@ It is the agent half of a pair. The UI half is [zed-claude-code-plus](https://gi
 
 - **Terminal parity:** `/plugin` marketplace management, `/rewind` checkpoints, `/branch`, `/fork`, `/clear`, `/export`, `/diff`, `/tasks`, `/btw`, `/subtask` and more ([full list](#commands-added-by-this-fork)). Claude Code refuses several of these in SDK mode, so the adapter runs them through the SDK control API or the `claude` CLI.
 - **Message editing:** a truncate request rewinds the conversation to before any earlier user message ([details](#editing-previous-messages)).
+- **Message queue:** a message sent while Claude works is delivered at the next tool boundary instead of interrupting it ([details](#queued-messages)).
 - **Usage visibility:** plan usage limits and prompt cache timing sent with each usage update ([details](#plan-usage-limits)).
 - **Background work:** move a running Bash, PowerShell or Agent call to the background; tasks are reported to the client and ended with their Claude Code process.
 - **Faster start:** new sessions claim a prewarmed Claude Code process.
@@ -108,6 +109,10 @@ Remote Control needs a claude.ai subscription login and isn't available when the
 ## Editing previous messages
 
 The adapter accepts a truncate request (`_claudeCodePlus/truncate`, advertised under `agentCapabilities._meta.claudeCodePlus`) that rewinds the conversation to just before a given user message. Stock Zed doesn't send it, so its **Edit** button stays disabled for this agent. The [zed-claude-code-plus](https://github.com/Shawdown/zed-claude-code-plus) build of Zed does: editing a message, including one from a reopened thread, restores the files Zed checkpointed and resends the edited prompt from that point.
+
+## Queued messages
+
+The adapter lists `steeredUserMessages` in `agentCapabilities._meta.claudeCodePlus`. A `_session/steering` request whose `_meta.claudeCodePlus.clientUserMessageId` carries an id hands the message to Claude Code without interrupting the running tool, and the adapter reports it back as a `user_message_chunk` with that `messageId` once Claude Code takes it in, at the next tool boundary. The zed-claude-code-plus build of Zed sends a message typed while Claude works this way and keeps it in the queue until that chunk arrives, like the Claude Code extension for VS Code.
 
 ## Starting a new thread with /clear
 

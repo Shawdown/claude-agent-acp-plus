@@ -8,7 +8,9 @@ import { PromptRequest, RequestError } from "@agentclientprotocol/sdk/unstable";
 export const STEER_METHOD = "_session/steering";
 
 /** Request-level steering options. `promptRequired` is opt-in so existing Hosts
- *  keep the established idle fallback behavior. */
+ *  keep the established idle fallback behavior. A steer with
+ *  `claudeCodePlus.clientUserMessageId` is reported back as a
+ *  `user_message_chunk` with that `messageId` when Claude Code takes it in. */
 type SteerMeta = {
   [key: string]: unknown;
   steering?: {

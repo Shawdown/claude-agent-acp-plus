@@ -788,7 +788,7 @@ function parseRunInBackgroundRequest(params: unknown): RunInBackgroundRequest {
   return { sessionId: record.sessionId, toolCallIds: record.toolCallIds };
 }
 
-function clientUserMessageId(params: PromptRequest): string | undefined {
+function clientUserMessageId(params: Pick<PromptRequest, "_meta">): string | undefined {
   const meta = params._meta as Record<string, unknown> | null | undefined;
   const plus = meta?.[PLUS_META_KEY] as { clientUserMessageId?: unknown } | undefined;
   const id = plus?.clientUserMessageId;
@@ -1163,6 +1163,10 @@ export type Session = {
    *  apart. */
   sentUserUuids?: Set<string>;
   clientMessageOrder?: string[];
+  /** The uuids of the steers that carried a client user message id and whose
+   *  echo has not come back yet. Their echo is reported to the client as a
+   *  `user_message_chunk` with that id, when Claude Code takes the message in. */
+  reportedSteers?: Set<string>;
   /** The adapter commands and their slot, created by `adapterCommandsOf`. */
   adapterCommands?: AdapterCommands;
   /** Remote Control at the start of this query, which Claude Code can ask for
@@ -2150,6 +2154,7 @@ export class ClaudeAcpAgent {
           },
           [PLUS_META_KEY]: {
             clientUserMessageIds: { version: 1 },
+            steeredUserMessages: { version: 1, method: STEER_METHOD },
             truncate: { version: 1, method: TRUNCATE_METHOD },
             runInBackground: { version: 1, method: RUN_IN_BACKGROUND_METHOD },
             ...(this.toolCallCapabilities.air.client
@@ -4181,7 +4186,11 @@ export class ClaudeAcpAgent {
       prompt: params.prompt,
     };
     const userMessage = promptToClaude(promptRequest);
-    const steeredUuid = randomUUID();
+    const clientId = clientUserMessageId(params);
+    const steeredUuid =
+      clientId && !session.sentUserUuids?.has(clientId)
+        ? (clientId as ReturnType<typeof randomUUID>)
+        : randomUUID();
     userMessage.uuid = steeredUuid;
     // Deliver into the running turn rather than queuing behind it as a fresh
     // prompt would.
@@ -4206,6 +4215,10 @@ export class ClaudeAcpAgent {
       this.startForeground(sessionId, turnInFlight);
     }
     (session.sentUserUuids ??= new Set()).add(steeredUuid);
+    if (steeredUuid === clientId) {
+      (session.clientMessageOrder ??= []).push(clientId);
+      (session.reportedSteers ??= new Set()).add(clientId);
+    }
     notePromptCacheRequest(session);
     session.input.push(userMessage);
     const firstText = params.prompt[0]?.type === "text" ? params.prompt[0].text : "";
@@ -8114,8 +8127,11 @@ export class ClaudeAcpAgent {
                 // steers of this adapter's client are stamped human too, so
                 // they are told apart by uuid: a steer matches no turn, and a
                 // turn can settle before its echo comes.
+                // A steer with a client id is reported the same way, when
+                // Claude Code takes it in (see Session.reportedSteers).
+                const reportedSteer = session.reportedSteers?.delete(message.uuid) ?? false;
                 const remoteContent =
-                  !sentByAdapter && isRemoteHumanMessage(message)
+                  reportedSteer || (!sentByAdapter && isRemoteHumanMessage(message))
                     ? stripLocalCommandMetadata(message.message.content)
                     : null;
                 if (remoteContent !== null) {
@@ -8985,6 +9001,7 @@ export class ClaudeAcpAgent {
     if (isSteering(session.activeTurn)) {
       for (const uuid of session.activeTurn.steeredEchoes) {
         this.trackOrphanCommand(session, uuid, "pending");
+        session.reportedSteers?.delete(uuid);
         abandoned.push(uuid);
       }
     }
