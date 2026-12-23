@@ -114,6 +114,8 @@ The adapter accepts a truncate request (`_claudeCodePlus/truncate`, advertised u
 
 The adapter lists `steeredUserMessages` in `agentCapabilities._meta.claudeCodePlus`. A `_session/steering` request whose `_meta.claudeCodePlus.clientUserMessageId` carries an id hands the message to Claude Code without interrupting the running tool, and the adapter reports it back as a `user_message_chunk` with that `messageId` once Claude Code takes it in, at the next tool boundary. The zed-claude-code-plus build of Zed sends a message typed while Claude works this way and keeps it in the queue until that chunk arrives, like the Claude Code extension for VS Code.
 
+Until then the message can be taken back with `_claudeCodePlus/withdrawSteer` (`{ sessionId, clientUserMessageId }`), named in the capability's `withdrawMethod`. It answers `{ withdrawn: true }` when Claude Code dropped the message from its queue, and `{ withdrawn: false }` when Claude Code already took it in, in which case its `user_message_chunk` reports it. Zed uses it to delete or edit a queued message that was already sent.
+
 ## Starting a new thread with /clear
 
 The adapter lists `clear`, `reset`, and `new` under `newThreadCommands` in `agentCapabilities._meta.claudeCodePlus`. The zed-claude-code-plus build of Zed handles these commands itself: instead of clearing the current conversation, it opens a new, empty thread for the same agent and switches to it. The previous thread stays in history. Stock Zed ignores the capability and sends `/clear` to the agent as before.

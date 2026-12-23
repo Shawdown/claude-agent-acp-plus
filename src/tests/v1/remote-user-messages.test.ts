@@ -184,6 +184,80 @@ describe("user messages typed in another client of the session", () => {
     expect(userChunks()).toEqual([]);
   });
 
+  it("withdraws a steer that Claude Code has not taken in yet", async () => {
+    const { agent, userChunks } = createAgent();
+    const input = new Pushable<any>();
+    const clientId = "3f2b7c1e-8a4d-4e5f-9b6a-1c2d3e4f5a6b";
+    let releaseResult!: () => void;
+    const resultGate = new Promise<void>((resolve) => (releaseResult = resolve));
+    async function* generator() {
+      const iterator = input[Symbol.asyncIterator]();
+      const { value: prompt } = await iterator.next();
+      yield echoOfAdapterMessage(prompt.uuid, "start the work");
+      await iterator.next();
+      await resultGate;
+      yield successfulResultMessage();
+      yield idle;
+    }
+    const query = wrapQuery(generator());
+    query.cancelAsyncMessage = vi.fn(async () => true);
+    agent.sessions["test-session"] = mockSessionState({ query, input });
+
+    const turn = agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "start the work" }],
+    });
+    await vi.waitFor(() => expect(agent.sessions["test-session"].activeTurn).toBeTruthy());
+    await agent.steer({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "also update the tests" }],
+      _meta: { claudeCodePlus: { clientUserMessageId: clientId } },
+    });
+
+    await expect(
+      agent.withdrawSteer({ sessionId: "test-session", clientUserMessageId: clientId }),
+    ).resolves.toEqual({ withdrawn: true });
+    releaseResult();
+
+    await expect(turn).resolves.toEqual(expect.objectContaining({ stopReason: "end_turn" }));
+    expect(query.cancelAsyncMessage).toHaveBeenCalledWith(clientId);
+    expect(userChunks()).toEqual([]);
+    expect(agent.sessions["test-session"].clientMessageOrder).not.toContain(clientId);
+  });
+
+  it("keeps a steer whose withdrawal Claude Code refuses", async () => {
+    const { agent } = createAgent();
+    const input = new Pushable<any>();
+    const clientId = "3f2b7c1e-8a4d-4e5f-9b6a-1c2d3e4f5a6b";
+    async function* generator() {
+      const iterator = input[Symbol.asyncIterator]();
+      const { value: prompt } = await iterator.next();
+      yield echoOfAdapterMessage(prompt.uuid, "start the work");
+      await iterator.next();
+      await new Promise(() => {});
+    }
+    const query = wrapQuery(generator());
+    query.cancelAsyncMessage = vi.fn(async () => false);
+    agent.sessions["test-session"] = mockSessionState({ query, input });
+
+    void agent.prompt({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "start the work" }],
+    });
+    await vi.waitFor(() => expect(agent.sessions["test-session"].activeTurn).toBeTruthy());
+    await agent.steer({
+      sessionId: "test-session",
+      prompt: [{ type: "text", text: "also update the tests" }],
+      _meta: { claudeCodePlus: { clientUserMessageId: clientId } },
+    });
+
+    await expect(
+      agent.withdrawSteer({ sessionId: "test-session", clientUserMessageId: clientId }),
+    ).resolves.toEqual({ withdrawn: false });
+    expect(agent.sessions["test-session"].reportedSteers).toContain(clientId);
+    expect(agent.sessions["test-session"].activeTurn?.steeredEchoes).toContain(clientId);
+  });
+
   it("does not repeat the echo of a turn that settled before its echo came", async () => {
     const { agent, userTexts } = createAgent();
     const input = new Pushable<any>();

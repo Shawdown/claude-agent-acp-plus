@@ -65,3 +65,83 @@ export function parseSteerRequest(params: unknown): SteerRequest {
     _meta: _meta as SteerMeta | null | undefined,
   };
 }
+
+/** Custom request a client uses to take back a steer that Claude Code has not
+ *  taken in yet, e.g. when the user deletes or edits a queued message. The
+ *  steer is named by the `claudeCodePlus.clientUserMessageId` it was sent
+ *  with. Advertised as `claudeCodePlus.steeredUserMessages.withdrawMethod`. */
+export const WITHDRAW_STEER_METHOD = "_claudeCodePlus/withdrawSteer";
+
+export type WithdrawSteerRequest = {
+  sessionId: string;
+  clientUserMessageId: string;
+};
+
+/** `withdrawn: false` means Claude Code already took the message in (or never
+ *  had it): its echo reports it in the transcript. */
+export type WithdrawSteerResponse = { withdrawn: boolean };
+
+export function parseWithdrawSteerRequest(params: unknown): WithdrawSteerRequest {
+  if (!params || typeof params !== "object") {
+    throw RequestError.invalidParams(undefined, "withdrawSteer params must be an object");
+  }
+  const { sessionId, clientUserMessageId } = params as Record<string, unknown>;
+  if (typeof sessionId !== "string" || sessionId.length === 0) {
+    throw RequestError.invalidParams(
+      undefined,
+      "withdrawSteer params require a non-empty sessionId",
+    );
+  }
+  if (typeof clientUserMessageId !== "string" || clientUserMessageId.length === 0) {
+    throw RequestError.invalidParams(
+      undefined,
+      "withdrawSteer params require a non-empty clientUserMessageId",
+    );
+  }
+  return { sessionId, clientUserMessageId };
+}
+
+/** The session state a reported steer leaves behind (see `steer()`). */
+export type SteerBookkeeping = {
+  query: object;
+  activeTurn?: { steeredEchoes?: Set<string>; steeredUuids?: Set<string> } | null;
+  reportedSteers?: Set<string>;
+  sentUserUuids?: Set<string>;
+  clientMessageOrder?: string[];
+};
+
+/** Ask Claude Code to drop the queued steer `uuid` and, when it did, forget the
+ *  steer so the turn settles as if it was never sent. Only a steer still
+ *  awaiting its echo (in `reportedSteers`) is asked about: one Claude Code took
+ *  in has already been reported. The SDK implements the request as
+ *  `Query.cancelAsyncMessage` without typing it, and it answers `false` once
+ *  the message left the queue. */
+export async function withdrawSteer(
+  session: SteerBookkeeping,
+  uuid: string,
+): Promise<WithdrawSteerResponse> {
+  if (!session.reportedSteers?.has(uuid)) return { withdrawn: false };
+  const cancelAsyncMessage = (session.query as { cancelAsyncMessage?: unknown }).cancelAsyncMessage;
+  if (typeof cancelAsyncMessage !== "function") {
+    throw RequestError.internalError(
+      undefined,
+      "This Claude Code version can't take back a queued message. Stop the turn to discard it.",
+    );
+  }
+  const cancelled = await (cancelAsyncMessage as (uuid: string) => Promise<unknown>).call(
+    session.query,
+    uuid,
+  );
+  // The echo can land while the request is out: its handler already deleted
+  // the uuid from `reportedSteers`, and the message counts as taken in.
+  if (cancelled !== true || session.reportedSteers?.delete(uuid) !== true) {
+    return { withdrawn: false };
+  }
+  session.activeTurn?.steeredEchoes?.delete(uuid);
+  session.activeTurn?.steeredUuids?.delete(uuid);
+  session.sentUserUuids?.delete(uuid);
+  const order = session.clientMessageOrder;
+  const position = order?.lastIndexOf(uuid) ?? -1;
+  if (order && position >= 0) order.splice(position, 1);
+  return { withdrawn: true };
+}

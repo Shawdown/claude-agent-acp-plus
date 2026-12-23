@@ -190,9 +190,14 @@ import {
 } from "./async-task-stop.js";
 import {
   STEER_METHOD,
+  WITHDRAW_STEER_METHOD,
   parseSteerRequest,
+  parseWithdrawSteerRequest,
+  withdrawSteer,
   type SteerRequest,
   type SteerResponse,
+  type WithdrawSteerRequest,
+  type WithdrawSteerResponse,
 } from "./steering.js";
 import {
   AUTH_STATUS_UPDATE_METHOD,
@@ -2154,7 +2159,11 @@ export class ClaudeAcpAgent {
           },
           [PLUS_META_KEY]: {
             clientUserMessageIds: { version: 1 },
-            steeredUserMessages: { version: 1, method: STEER_METHOD },
+            steeredUserMessages: {
+              version: 1,
+              method: STEER_METHOD,
+              withdrawMethod: WITHDRAW_STEER_METHOD,
+            },
             truncate: { version: 1, method: TRUNCATE_METHOD },
             runInBackground: { version: 1, method: RUN_IN_BACKGROUND_METHOD },
             ...(this.toolCallCapabilities.air.client
@@ -4224,6 +4233,13 @@ export class ClaudeAcpAgent {
     const firstText = params.prompt[0]?.type === "text" ? params.prompt[0].text : "";
     await this.publishGoalFromPrompt(sessionId, firstText, steeredUuid);
     return { outcome: "injected" };
+  }
+
+  /** Take back a steer Claude Code has not taken in yet (see `withdrawSteer`). */
+  async withdrawSteer(params: WithdrawSteerRequest): Promise<WithdrawSteerResponse> {
+    const session = this.sessions[params.sessionId];
+    if (!session) throw RequestError.resourceNotFound(params.sessionId);
+    return withdrawSteer(session, params.clientUserMessageId);
   }
 
   async runInBackground(params: RunInBackgroundRequest): Promise<RunInBackgroundResponse> {
@@ -13673,6 +13689,11 @@ export function v1AgentApp(
     .onNotification(methods.agent.session.cancel, (ctx) => agent.cancel(ctx.params))
     .onRequest<SteerRequest, SteerResponse>(STEER_METHOD, { parse: parseSteerRequest }, (ctx) =>
       agent.steer(ctx.params),
+    )
+    .onRequest<WithdrawSteerRequest, WithdrawSteerResponse>(
+      WITHDRAW_STEER_METHOD,
+      { parse: parseWithdrawSteerRequest },
+      (ctx) => agent.withdrawSteer(ctx.params),
     )
     .onRequest<TruncateRequest, Record<string, never>>(
       TRUNCATE_METHOD,
