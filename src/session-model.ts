@@ -740,6 +740,8 @@ export async function getAvailableModels(
   narrowedByGateway = false,
   /** Claude Code's `get_settings` answer for this query, read after `initialize`. */
   cliSettings?: QuerySettings,
+  /** The model the user last picked in the resumed session (`readSessionChoices`). */
+  pickedModel?: string,
 ): Promise<SessionModelState> {
   // A gateway that lists none of the SDK's models leaves none to offer
   // (`narrowToGatewayModels`). The session stays on the model the SDK runs,
@@ -763,13 +765,21 @@ export async function getAvailableModels(
   let currentModel = models[0];
   let resolvedFromInput: string | undefined;
   // Model priority (highest to lowest):
-  // 1. ANTHROPIC_MODEL environment variable (settings `env` block wins over launch env)
-  // 2. settings.model (user configuration)
-  // 3. the resumed session's live model (resumed sessions only)
-  // 4. models[0] (default first model)
+  // 1. the model the user last picked in the session (resumed sessions only)
+  // 2. ANTHROPIC_MODEL environment variable (settings `env` block wins over launch env)
+  // 3. settings.model (user configuration)
+  // 4. the resumed session's live model (resumed sessions only)
+  // 5. models[0] (default first model)
+  const picked =
+    isResumedSession && pickedModel
+      ? (models.find((m) => m.value === pickedModel) ?? resolveModelPreference(models, pickedModel))
+      : null;
   const rawEnvModel = settings.env?.ANTHROPIC_MODEL ?? process.env.ANTHROPIC_MODEL;
   const envModel = typeof rawEnvModel === "string" && rawEnvModel.trim() ? rawEnvModel : undefined;
-  if (envModel) {
+  if (picked) {
+    currentModel = picked;
+    resolvedFromInput = picked.value;
+  } else if (envModel) {
     const match = resolveModelPreference(models, envModel);
     if (match) {
       currentModel = match;

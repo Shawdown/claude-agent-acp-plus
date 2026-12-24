@@ -72,6 +72,7 @@ import {
   readResumedTail,
   resumedModelFromTranscript,
 } from "../resumed-session.js";
+import { readSessionChoices, type SessionChoices, withSessionChoices } from "../session-choices.js";
 import { mergeEffortSettings } from "../session-effort.js";
 import { configuredSettings, resolveThinkingConfig } from "../session-env.js";
 import { resolveInitialPermissionMode, startModeUnderPolicy } from "../session-mode.js";
@@ -164,6 +165,8 @@ interface StartOptions {
    * that the transcript records, as an explicit mode does on v1.
    */
   permissionMode?: PermissionMode;
+  /** A resume's and its probe's: the model and effort last picked in the session. */
+  picked?: SessionChoices;
 }
 
 /** The ACP v2 surface, for one connection. */
@@ -847,7 +850,9 @@ class V2Agent implements AgentHandle, SessionConnection {
         replayFrom != null ? getSessionMessages(sessionId, { dir: params.cwd }) : undefined;
       // The read across compactions overlaps the start of the query.
       if (history) replayed = acrossCompactions(history, params.cwd);
-      session = await this.startSession(sessionId, params, sessionId, history);
+      session = await this.startSession(sessionId, params, sessionId, history, {
+        picked: readSessionChoices(sessionId),
+      });
     }
     await session.setInitialConfigOptions(initial);
     let subagents: SubagentReplay | undefined;
@@ -996,6 +1001,7 @@ class V2Agent implements AgentHandle, SessionConnection {
     const probeId = randomUUID();
     const probe = await this.openQuery(probeId, setup, sessionId ?? undefined, undefined, {
       optionsOnly: true,
+      picked: readSessionChoices(sessionId ?? undefined),
     });
     try {
       return fields(
@@ -1370,13 +1376,11 @@ class V2Agent implements AgentHandle, SessionConnection {
     resume: string | undefined,
     /** The resumed transcript, when the caller reads it anyway (a replay). */
     history?: Promise<SessionMessage[]>,
-    { optionsOnly = false, permissionMode }: { optionsOnly?: boolean } & StartOptions = {},
+    { optionsOnly = false, ...options }: { optionsOnly?: boolean } & StartOptions = {},
   ) {
     const names = mcpServerNames(params.mcpServers, clientOptions(params._meta)?.mcpServers);
     return startAroundRefusedMcpServers(!optionsOnly && names.length > 0, (withoutMcpServers) =>
-      this.startQuery(sessionId, params, resume, history, optionsOnly, withoutMcpServers, {
-        permissionMode,
-      }),
+      this.startQuery(sessionId, params, resume, history, optionsOnly, withoutMcpServers, options),
     );
   }
 
@@ -1391,10 +1395,10 @@ class V2Agent implements AgentHandle, SessionConnection {
     history: Promise<SessionMessage[]> | undefined,
     optionsOnly: boolean,
     mcpServersRefused: boolean,
-    { permissionMode }: StartOptions = {},
+    { permissionMode, picked = {} }: StartOptions = {},
   ) {
     const request = await validatedSetup(params);
-    const client = clientOptions(params._meta);
+    const client = withSessionChoices(clientOptions(params._meta), picked);
     // A resume stops at a pending rewind point, or the dropped turns come back.
     // The `session/options` probe leaves the transcript and `rewind.json` alone.
     const resumeSessionAt =
@@ -1660,6 +1664,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         this.logger,
         querySettings,
         cliSettings,
+        picked.model,
       );
     } catch (error) {
       // Claude Code refused a fresh session's model pin.

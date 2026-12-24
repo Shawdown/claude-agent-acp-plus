@@ -55,7 +55,8 @@ export function withClientHooks(
  * narrowed by the `availableModels` allowlist of `configuredSettings`, the
  * settings that the query got, and then by the provider (`narrow`, see
  * `sessionModelRows`), with the current model from `ANTHROPIC_MODEL`, the
- * settings' `model`, or the transcript of a resumed session
+ * settings' `model`, or the transcript of a resumed session, after the model
+ * the user last picked in it
  * (`getAvailableModels`, which sets it on the query when needed), and the
  * current model's capabilities, also for a resumed model outside the
  * allowlist (`withCurrentModelInfo`).
@@ -72,6 +73,8 @@ export async function sessionModels(
   configuredSettings?: Settings,
   /** Claude Code's `get_settings` answer for this query (see `followQueryPolicy`). */
   cliSettings?: QuerySettings,
+  /** The model the user last picked in the resumed session (`readSessionChoices`). */
+  pickedModel?: string,
 ): Promise<{
   models: SessionModelState;
   modelInfos: ModelInfo[];
@@ -97,6 +100,7 @@ export async function sessionModels(
     resumed?.model,
     narrowedByProvider,
     cliSettings,
+    pickedModel,
   );
   return { models, ...withCurrentModelInfo(narrowed, listed, models.currentModelId) };
 }

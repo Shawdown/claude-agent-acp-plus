@@ -456,6 +456,12 @@ import { PLUGIN_COMMAND_NAME } from "../plugin-command.js";
 import { restartParams } from "../restart-params.js";
 import { readSessionAlias, writeSessionAlias } from "../session-aliases.js";
 import {
+  readSessionChoices,
+  rememberSessionChoice,
+  type SessionChoices,
+  withSessionChoices,
+} from "../session-choices.js";
+import {
   ADAPTER_OWNED_COMMANDS,
   parseExtraCommand,
   runExtraCommand,
@@ -1864,6 +1870,8 @@ type SessionCreation = {
   forkSession?: boolean;
   publicSessionId?: string;
   permissionMode?: PermissionMode;
+  /** A resume's and its probe's: the model and effort last picked in the session. */
+  picked?: SessionChoices;
   /** Start a NEW conversation, but under this id instead of a random one.
    *  `resume` continues a stored conversation and fails when the CLI never
    *  wrote one; this keeps the ACP session id alive with an empty history.
@@ -2375,6 +2383,7 @@ export class ClaudeAcpAgent {
           ...this.resumeOptions(params.sessionId),
           resumedModelHint: transcript.then(({ model }) => model),
           replayState: pending.state,
+          picked: readSessionChoices(params.sessionId),
         },
       );
     } catch (error) {
@@ -3890,6 +3899,7 @@ export class ClaudeAcpAgent {
       resumedModelHint?: string | Promise<string | undefined>;
       replacingSession?: Session;
       optionsOnly?: boolean;
+      picked?: SessionChoices;
       resumeSessionAt?: string;
       resumeDropsTurn?: string;
       replayState?: ReplayState;
@@ -11553,6 +11563,7 @@ export class ClaudeAcpAgent {
         o.id === configId && typeof o.currentValue === "string" ? { ...o, currentValue: value } : o,
       );
     }
+    rememberSessionChoice(sessionId, configId, value, this.logger);
   }
 
   /** Reconcile adapter model state after the SDK switched the session's
@@ -11745,6 +11756,7 @@ export class ClaudeAcpAgent {
       permissionMode: livePermissionMode,
       optionsOnly,
       ...(resumedSession ? { resumedModelHint: resumedSession.model } : {}),
+      picked: readSessionChoices(params.sessionId),
     };
     // A live session may never have been prompted, so it may have no stored
     // conversation to resume (see `recreateLiveSession`). For a session that
@@ -12116,7 +12128,8 @@ export class ClaudeAcpAgent {
         { allowBypass, allowAuto },
       );
 
-    const userProvidedOptions = sessionMeta?.claudeCode?.options;
+    const picked = creationOpts.picked ?? {};
+    const userProvidedOptions = withSessionChoices(sessionMeta?.claudeCode?.options, picked);
     const forwardSubagentText = this.forwardsSubagentText(params._meta);
 
     // Configure thinking behavior from environment variables
@@ -12633,6 +12646,7 @@ export class ClaudeAcpAgent {
         resumedModel,
         resolvedProvider?.listedModels !== undefined,
         cliSettings,
+        picked.model,
       );
       timing.phase("models");
 

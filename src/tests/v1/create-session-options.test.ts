@@ -1848,6 +1848,68 @@ describe("createSession options merging", () => {
       expect(agent.sessions).toEqual({});
     });
 
+    describe("the model and effort last picked in a session", () => {
+      const sessionId = "7f1c5b0e-3c53-4c0c-9d0a-0d6c1f0a2b11";
+      let switched: string[];
+
+      beforeEach(async () => {
+        switched = [];
+        setModelImpl = async (model) => void switched.push(model);
+        fs.writeFileSync(
+          path.join(process.env.CLAUDE_CONFIG_DIR!, "settings.json"),
+          JSON.stringify({ model: "claude-sonnet-4-6", effortLevel: "high" }),
+        );
+        const { sessionId: picked } = await agent.newSession({ cwd, mcpServers: [] });
+        for (const [configId, value] of [
+          ["model", "claude-haiku-4-5"],
+          ["effort", "low"],
+        ]) {
+          await agent.setSessionConfigOption({ sessionId: picked, configId, value });
+        }
+        const store = path.join(process.env.CLAUDE_CONFIG_DIR!, "acp-session-choices.json");
+        const stored = JSON.parse(fs.readFileSync(store, "utf8"));
+        fs.writeFileSync(store, JSON.stringify({ [sessionId]: stored[picked] }));
+        agent = new ClaudeAcpAgent(createMockClient());
+        switched = [];
+      });
+
+      it.each(["session/resume", "session/load", "session/options"] as const)(
+        "start a %s of the session after a restart over the settings",
+        async (request) => {
+          const context = { cwd, sessionId, mcpServers: [] };
+          const response =
+            request === "session/resume"
+              ? await agent.resumeSession(context)
+              : request === "session/load"
+                ? await agent.loadSession(context)
+                : await agent.sessionOptions(context);
+
+          expect(values(response)).toMatchObject({ model: "claude-haiku-4-5", effort: "low" });
+          expect(capturedOptions!.effort).toBe("low");
+          expect(switched).toEqual(["claude-haiku-4-5"]);
+        },
+      );
+
+      it("give way to the client's effort and to a stored model the session no longer offers", async () => {
+        initModels = [TWO_MODELS[0]!];
+        const response = await agent.resumeSession({
+          cwd,
+          sessionId,
+          mcpServers: [],
+          _meta: { claudeCode: { options: { effort: "medium" } } },
+        });
+
+        expect(values(response)).toMatchObject({ model: "claude-sonnet-4-6", effort: "medium" });
+        expect(capturedOptions!.effort).toBe("medium");
+      });
+
+      it("are not taken by a fork of the session", async () => {
+        await agent.unstable_forkSession({ cwd, sessionId, mcpServers: [] });
+        expect(capturedOptions!.effort).toBeUndefined();
+        expect(switched).not.toContain("claude-haiku-4-5");
+      });
+    });
+
     /** Lets the agent guard the writers of a session, as AIR does. */
     const guardWriters = () =>
       agent.initialize({

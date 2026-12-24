@@ -3612,6 +3612,83 @@ describe("ACP v2 sessions", () => {
       expect(fastOption(updates[0])).toMatchObject({ currentValue: true });
     });
 
+    describe("the model and effort last picked in a session", () => {
+      const OPUS_HIGH = { ...OPUS, value: "claude-opus-4-9", displayName: "Claude Opus 4.9" };
+      let sessionId: string;
+      let switched: Array<string | undefined>;
+
+      beforeEach(async () => {
+        sdk.initializationResult = async () => ({ models: [OPUS, OPUS_HIGH, HAIKU] });
+        await mkdir(process.env.CLAUDE_CONFIG_DIR!, { recursive: true });
+        await writeFile(
+          path.join(process.env.CLAUDE_CONFIG_DIR!, "settings.json"),
+          JSON.stringify({ model: "claude-opus-4-8", effortLevel: "medium" }),
+        );
+        const client = v2Client();
+        sessionId = await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          for (const [configId, value] of [
+            ["model", "claude-opus-4-9"],
+            ["effort", "low"],
+          ]) {
+            await agent.request(v2.methods.agent.session.setConfigOption, {
+              sessionId,
+              configId,
+              type: "id",
+              value,
+            });
+          }
+          await client.authUpdate(1);
+          return sessionId;
+        });
+        switched = [];
+        sdk.setModel = async (model) => void switched.push(model);
+        sdk.queryOptions = [];
+      });
+
+      it.each([
+        ["session/resume", v2.methods.agent.session.resume],
+        ["session/options", v2.methods.agent.session.options],
+      ])("start a %s of the session after a restart over the settings", async (_name, method) => {
+        const client = v2Client();
+        const response = await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent);
+          const response = await agent.request(method, { sessionId, cwd });
+          await client.authUpdate(1);
+          return response;
+        });
+
+        expect(values(response.configOptions)).toMatchObject({
+          model: ["select", "claude-opus-4-9"],
+          effort: ["select", "low"],
+        });
+        expect(sdk.queryOptions.at(-1)!.effort).toBe("low");
+        expect(switched).toEqual(["claude-opus-4-9"]);
+      });
+
+      it("give way to the client's effort and to a stored model the session no longer offers", async () => {
+        sdk.initializationResult = async () => ({ models: [OPUS, HAIKU] });
+        const client = v2Client();
+        const response = await client.app.connectWith(connectRouter(), async (agent) => {
+          await initializeV2(agent);
+          const response = await agent.request(v2.methods.agent.session.resume, {
+            sessionId,
+            cwd,
+            _meta: { claudeCode: { options: { effort: "high" } } },
+          });
+          await client.authUpdate(1);
+          return response;
+        });
+
+        expect(values(response.configOptions)).toMatchObject({
+          model: ["select", "claude-opus-4-8"],
+          effort: ["select", "high"],
+        });
+        expect(sdk.queryOptions.at(-1)!.effort).toBe("high");
+      });
+    });
+
     it("reports a refusal fallback with a notice and follows the model it swapped to", async () => {
       sdk.initializationResult = async () => ({ models: [OPUS, HAIKU] });
       scriptTurns(async function* (options) {

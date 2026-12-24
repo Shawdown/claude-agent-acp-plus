@@ -48,6 +48,7 @@ import type {
 import { applyInitialConfigOptions } from "../initial-config-options.js";
 import type { Logger } from "../logger.js";
 import type { SubagentModels } from "../native-subagents.js";
+import { rememberSessionChoice } from "../session-choices.js";
 import { DEFAULT_AGENT_ID } from "../session-config-ids.js";
 import {
   AGENT_CONFIG_ID,
@@ -569,6 +570,7 @@ export class SessionConfig {
           value !== "default"
             ? { pinned: value, applied: value }
             : { pinned: undefined, applied: undefined };
+        rememberSessionChoice(this.sessionId, EFFORT_CONFIG_ID, value, this.logger);
         return;
       case AGENT_CONFIG_ID:
         await this.selectAgent(value);
@@ -733,6 +735,7 @@ export class SessionConfig {
   private async recordModel(value: string, duringSetup = false): Promise<void> {
     const info = this.modelInfos.find((model) => model.value === value);
     this.session.models = { ...this.session.models, currentModelId: value };
+    rememberSessionChoice(this.sessionId, MODEL_CONFIG_ID, value, this.logger);
     const modeDowngraded = await this.rules.reconcileForModel(this.session, info);
     // `model_not_allowed` described the model the session left. The other
     // reasons are account- or environment-scoped and stay true.
