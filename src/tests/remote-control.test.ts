@@ -135,6 +135,27 @@ describe("RemoteControlAtStartup", () => {
     },
   );
 
+  it.each<[string, RemoteControlCommand, unknown[]]>([
+    ["unnamed", { action: "connect" }, [true]],
+    ["named", { action: "connect", name: "laptop" }, [true, "laptop"]],
+  ])(
+    "starts %s Remote Control of the user again after each restart, though Claude Code does not ask",
+    async (_case, command, call) => {
+      const first = new RemoteControlAtStartup(false);
+      first.commandRan(command);
+      const second = new RemoteControlAtStartup(false);
+      const third = new RemoteControlAtStartup(false);
+      const enableRemoteControl = connects();
+
+      second.restartedFrom(first);
+      await second.connect(startupSession(enableRemoteControl));
+      third.restartedFrom(second);
+      await third.connect(startupSession(enableRemoteControl));
+
+      expect(enableRemoteControl.mock.calls).toEqual([call, call]);
+    },
+  );
+
   it("keeps Remote Control off through a second restart", async () => {
     const first = new RemoteControlAtStartup(true);
     first.commandRan({ action: "disconnect" });

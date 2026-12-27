@@ -1285,6 +1285,27 @@ describe("ACP v2 core", () => {
       expect(notices()[1]).toMatchObject({ title: "Remote Control connected" });
     });
 
+    it("starts the user's /remote-control again on the new query of a restart", async () => {
+      const enableRemoteControl = vi.fn(async () => ({
+        session_url: "https://claude.ai/code/session_123",
+      }));
+      sdk.enableRemoteControl = enableRemoteControl;
+      const client = v2Client();
+      await client.connect(async (agent) => {
+        const { response } = await openSession(agent);
+        await agent.request(v2.methods.agent.session.prompt, {
+          sessionId: response.sessionId,
+          prompt: [{ type: "text", text: "/rc laptop" }],
+        });
+        await vi.waitFor(() => expect(enableRemoteControl).toHaveBeenCalledOnce());
+        await setProvider(agent);
+        await vi.waitFor(() => expect(enableRemoteControl).toHaveBeenCalledTimes(2));
+      });
+
+      expect(sdk.processes).toHaveLength(2);
+      expect(enableRemoteControl).toHaveBeenLastCalledWith(true, "laptop");
+    });
+
     it("keeps Remote Control off on the new query of a restart after /remote-control off", async () => {
       sdk.remoteControlAtStartup = true;
       const enableRemoteControl = vi.fn(async () => ({

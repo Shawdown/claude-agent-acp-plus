@@ -3532,6 +3532,11 @@ export class ClaudeAcpAgent {
         this.logger.error("Failed to restore Fast mode after restarting the conversation:", error),
       );
     }
+    if (fresh.tornDown) return;
+    // Closing the old query ended its Remote Control. As in
+    // `replaceSessionQuery`, before the edited message starts its turn.
+    fresh.remoteControlAtStartup?.restartedFrom(session.remoteControlAtStartup);
+    void this.connectRemoteControlAtStartup(sessionId);
   }
 
   /** Checked before `followRewind` so that a prompt which has nothing to follow does not yield. */
@@ -3692,8 +3697,9 @@ export class ClaudeAcpAgent {
    * query: after the setup response, and after each restart of the query, as
    * closing the old query ended its Remote Control. A load or resume that
    * keeps the live session's query starts nothing; one that changes its
-   * parameters restarts the query (see `getOrCreateSession`). A restart after
-   * the user turned Remote Control off starts nothing either (see
+   * parameters restarts the query (see `getOrCreateSession`). A restart keeps
+   * the user's last `/remote-control`: it starts Remote Control that the user
+   * turned on, and nothing after the user turned it off (see
    * `RemoteControlAtStartup.restartedFrom`).
    */
   async connectRemoteControlAtStartup(sessionId: string): Promise<void> {
@@ -11767,7 +11773,7 @@ export class ClaudeAcpAgent {
           ...this.resumeOptions(params.sessionId),
           ...creation,
         });
-    // A restart too: Remote Control that the user turned off stays off. Before
+    // A restart too: Remote Control stays on or off as the user last chose. Before
     // the handler's `afterSetupResponse`, whose timer connects the new query.
     // An options probe restarts nothing: the session keeps its query.
     if (existingSession && !optionsOnly) {
@@ -13043,7 +13049,7 @@ export class ClaudeAcpAgent {
     if (session.reportedMcpServers) {
       recreated.reportedMcpServers = new Set(session.reportedMcpServers);
     }
-    // Remote Control that the user turned off stays off on the new query.
+    // The new query keeps Remote Control on or off as the user last chose.
     recreated.remoteControlAtStartup?.restartedFrom(session.remoteControlAtStartup);
     await this.restoreSessionChoices(sessionId, recreated, session);
     if (recreated.tornDown) return;

@@ -463,7 +463,7 @@ export class V2Session implements RequestTarget {
 
   /**
    * A restart replaced the query of `previous` with this session's: Remote
-   * Control that the user turned off there stays off (see
+   * Control stays on or off as the user last chose there (see
    * `SessionAdapterCommands.restartedFrom`).
    */
   remoteControlRestartedFrom(previous: V2Session): void {

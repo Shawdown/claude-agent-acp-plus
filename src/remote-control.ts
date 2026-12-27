@@ -127,18 +127,21 @@ export function startsWithRemoteControl(
   );
 }
 
-/** Starts Remote Control for a session that starts with it, and returns the
- *  notice that tells the user how it went. A notice cannot be withdrawn once
- *  sent, so its title reports the connection as an event rather than a state
+/** Starts Remote Control for a session that starts with it, under `name` if the
+ *  user gave one, and returns the notice that tells the user how it went. A
+ *  notice cannot be withdrawn once sent, so its title reports the connection as an event rather than a state
  *  that `/remote-control off` would make untrue. A refusal, such as Remote
  *  Control being disabled by policy, comes back as a warning instead of a
  *  throw. */
 export async function startRemoteControl(
   query: RemoteControlQuery,
   logger: { error: (...args: unknown[]) => void },
+  name?: string,
 ): Promise<SessionNotice> {
   try {
-    const { session_url } = await query.enableRemoteControl(true);
+    const { session_url } = await (name === undefined
+      ? query.enableRemoteControl(true)
+      : query.enableRemoteControl(true, name));
     const link = session_url
       ? `Continue this session from claude.ai/code or the Claude mobile app: ${session_url}`
       : "Claude Code did not return a session URL.";
@@ -169,18 +172,19 @@ export type RemoteControlAtStartupSession = {
 
 /**
  * Remote Control at the start of a query that Claude Code asked to start with
- * it (see {@link startsWithRemoteControl}). Each core keeps one per query and
- * connects it after the query's setup response and after a restart, whose new
- * query asks again: closing the old query ended its Remote Control. Unless the
- * user turned it off: a restart carries the user's last `/remote-control` into
- * the new query (see {@link restartedFrom}). A session that a failed restart
+ * it (see {@link startsWithRemoteControl}), or that replaced a query on which
+ * the user turned it on. Each core keeps one per query and connects it after
+ * the query's setup response and after a restart, such as the one of an edited
+ * message: closing the old query ended its Remote Control. A restart carries
+ * the user's last `/remote-control` into the new query, on or off (see
+ * {@link restartedFrom}). A session that a failed restart
  * lost carries nothing: the client sets it up again, and that setup asks
  * afresh. Holding prompts back and sending the notice are each core's own, as
  * they follow the core's turn model.
  */
 export class RemoteControlAtStartup {
-  /** Whether the user's last `/remote-control` on this query turned it off. */
-  private turnedOff = false;
+  /** The user's last `/remote-control` on this query or one it replaced. */
+  private lastCommand: RemoteControlCommand | undefined;
 
   constructor(private asked: boolean) {}
 
@@ -189,27 +193,28 @@ export class RemoteControlAtStartup {
    * out, so a restart that overlaps the request already knows.
    */
   commandRan(command: RemoteControlCommand): void {
-    this.turnedOff = command.action === "disconnect";
+    this.lastCommand = command;
   }
 
   /**
    * A restart replaced the query of `previous` with this one. Remote Control
-   * that the user turned off there stays off: this query asks again only
-   * because the setting does, and the setting can come from a rollout the user
-   * never chose.
+   * that the user turned on there starts again under the same name, also when
+   * Claude Code does not ask for it. Remote Control that the user turned off
+   * there stays off: this query asks again only because the setting does, and
+   * the setting can come from a rollout the user never chose.
    */
   restartedFrom(previous: RemoteControlAtStartup | undefined): void {
-    if (!previous?.turnedOff) return;
-    this.turnedOff = true;
-    this.asked = false;
+    if (!previous?.lastCommand) return;
+    this.lastCommand = previous.lastCommand;
+    this.asked = previous.lastCommand.action === "connect";
   }
 
   /**
    * Starts Remote Control on the first call, and resolves the notice that
    * tells the user how it went. When nothing starts, it returns `undefined`
    * rather than a promise, so a core can hold its prompts back in the same
-   * synchronous step: Claude Code did not ask, the user turned it off before
-   * a restart, an earlier call ran, the query is closed or has no Remote
+   * synchronous step: neither Claude Code nor the user's `/remote-control`
+   * before a restart asked for it, the user turned it off before a restart, an earlier call ran, the query is closed or has no Remote
    * Control, or the session is busy, as the notice would land inside that
    * work. `/remote-control` still connects the session then.
    */
@@ -224,7 +229,12 @@ export class RemoteControlAtStartup {
       );
       return undefined;
     }
-    return startRemoteControl(query, session.logger);
+    const command = this.lastCommand;
+    return startRemoteControl(
+      query,
+      session.logger,
+      command?.action === "connect" ? command.name : undefined,
+    );
   }
 }
 

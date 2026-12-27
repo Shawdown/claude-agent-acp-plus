@@ -77,8 +77,8 @@ export class SessionAdapterCommands {
    * Code asked to start with it, and reports how it went in a notice (see
    * `RemoteControlAtStartup`). It runs once per query, so a later resume of
    * the live session starts nothing, while a restart of the query (see
-   * `restarts.ts`), whose new query asks again, starts it again, unless the
-   * user turned it off before (see {@link restartedFrom}). The session holds
+   * `restarts.ts`) starts it again when the new query asks or the user turned
+   * it on before, unless the user turned it off (see {@link restartedFrom}). The session holds
    * its prompts back until the notice is sent.
    */
   async connectAtStartup(): Promise<void> {
@@ -88,7 +88,7 @@ export class SessionAdapterCommands {
 
   /**
    * A restart replaced the query of `previous` with this one: Remote Control
-   * that the user turned off there stays off (see
+   * stays on or off as the user last chose there (see
    * `RemoteControlAtStartup.restartedFrom`).
    */
   restartedFrom(previous: SessionAdapterCommands): void {

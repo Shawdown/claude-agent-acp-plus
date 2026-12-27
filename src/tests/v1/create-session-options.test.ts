@@ -2683,6 +2683,64 @@ describe("createSession options merging", () => {
       },
     );
 
+    describe("when the client edits a message", () => {
+      const cases: [string, string, string | undefined][] = [
+        ["a later message", "u2", "a1"],
+        ["the first message", "u1", undefined],
+      ];
+      const user = (uuid: string) => ({
+        type: "user",
+        uuid,
+        parent_tool_use_id: null,
+        message: { role: "user", content: uuid },
+      });
+      const calls = async (id: string, resumeAt: string | undefined, commands: string[]) => {
+        const enableRemoteControl = vi.fn(async (_enabled: boolean, _name?: string) => ({
+          session_url: "https://claude.ai/code/session_123",
+        }));
+        enableRemoteControlImpl = enableRemoteControl;
+        const { sessionId } = await agent.newSession({ cwd: process.cwd(), mcpServers: [] });
+        // Past the timer of the setup response, which connects a query that asks.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        for (const text of commands) {
+          await agent.prompt({ sessionId, prompt: [{ type: "text", text }] });
+        }
+        const before = enableRemoteControl.mock.calls.length;
+        const optionsBefore = capturedOptions;
+        sessionMessagesResult = async () => [
+          user("u1"),
+          {
+            type: "assistant",
+            uuid: "a1",
+            parent_tool_use_id: null,
+            message: { role: "assistant", content: [{ type: "text", text: "one" }] },
+          },
+          user("u2"),
+        ];
+
+        await agent.truncateSession({ sessionId, clientUserMessageId: id });
+        await agent.sessions[sessionId]!.adapterCommands?.done;
+
+        expect(capturedOptions).not.toBe(optionsBefore);
+        expect(capturedOptions!.resumeSessionAt).toBe(resumeAt);
+        return enableRemoteControl.mock.calls.slice(before);
+      };
+
+      it.each(cases)("starts the user's /rc again after an edit of %s", async (_case, id, at) => {
+        expect(await calls(id, at, ["/rc laptop"])).toEqual([[true, "laptop"]]);
+      });
+
+      it("starts it again when Claude Code asks for it", async () => {
+        remoteControlAutoEnable = true;
+        expect(await calls("u2", "a1", [])).toEqual([[true]]);
+      });
+
+      it("keeps it off after /rc off", async () => {
+        remoteControlAutoEnable = true;
+        expect(await calls("u2", "a1", ["/rc laptop", "/rc off"])).toEqual([]);
+      });
+    });
+
     it("keeps Remote Control off on the new query of a provider switch while /remote-control off is still out", async () => {
       remoteControlAutoEnable = true;
       let turnOff!: () => void;
