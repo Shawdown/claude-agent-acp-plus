@@ -2,8 +2,9 @@ Fork of agentclientprotocol/claude-agent-acp that adds `/plugin`, `/rc`, and the
 
 ## What's new in this release
 
-- Based on upstream claude-agent-acp 0.113.0 (was 0.112.0), with Claude Agent SDK 0.3.331. Highlights: Remote Control starts on its own when Claude Code is set to start it, and background tasks are tracked correctly. See the [upstream changelog](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/CHANGELOG.md).
-- `/plugin` now runs on upstream's implementation (adds `--json` and `/marketplace`). The fork keeps `/plugin available [filter]` and `/plugin reload`, and still refreshes the command list after each `/plugin` command.
+- Remote Control reconnects by itself after you edit a message, or use `/rewind` or `/clear`.
+- A reopened thread keeps the model and thinking level you last picked in it.
+- Based on upstream claude-agent-acp 0.120.1 (was 0.119.1), with Claude Agent SDK 0.3.358. Highlights: background commands show their output in their terminal, monitors show what they watch and can be stopped, and a dangerous `rm` is denied in bypass mode. See the [upstream changelog](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/CHANGELOG.md).
 
 ## Install
 

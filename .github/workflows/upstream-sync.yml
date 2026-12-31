@@ -140,7 +140,7 @@ jobs:
         run: |
           npm ci
           # -u rewrites only the file snapshots; every other assertion still fails the run.
-          npx vitest run -u $SCENARIO_TESTS
+          npx vitest run $SCENARIO_TESTS -u
           git add -- "$SNAPSHOTS"
           git commit -q --amend --no-edit
 
@@ -245,7 +245,7 @@ jobs:
               echo "npm version $VERSION-plus.1 --no-git-tag-version"
               echo "npm install --package-lock-only --ignore-scripts"
               echo "git commit -am \"Merge upstream claude-agent-acp $TAG\""
-              echo "# record the snapshots again on Linux: npx vitest run -u $SCENARIO_TESTS"
+              echo "# record the snapshots again on Linux: npx vitest run $SCENARIO_TESTS -u"
               echo "git push origin $BASE"
               echo '```'
             fi

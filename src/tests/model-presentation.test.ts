@@ -381,6 +381,7 @@ describe("the current model under Claude Code's settings report", () => {
   const currentModel = async (
     cliSettings: Parameters<typeof getAvailableModels>[9],
     resumedModel?: string,
+    clientModel?: string,
   ) => {
     const setModel = vi.fn();
     const state = await getAvailableModels(
@@ -395,6 +396,7 @@ describe("the current model under Claude Code's settings report", () => {
       resumedModel,
       false,
       cliSettings,
+      clientModel,
     );
     return { current: state.currentModelId, setModel };
   };
@@ -428,12 +430,26 @@ describe("the current model under Claude Code's settings report", () => {
     expect(setModel).not.toHaveBeenCalled();
   });
 
-  it("keeps a resumed session on its transcript's model over the reported one", async () => {
+  it("keeps the client's model for a resumed session over ANTHROPIC_MODEL", async () => {
+    const { current, setModel } = await currentModel(
+      cliSettingsReport({
+        user: { env: { ANTHROPIC_MODEL: "fable" } },
+        model: "claude-sonnet-5-5",
+      }),
+      "claude-opus-5-5",
+      "sonnet",
+    );
+    expect(current).toBe("sonnet");
+    expect(setModel).not.toHaveBeenCalled();
+  });
+
+  it("shows the model that the CLI reports for a resumed session over its transcript's", async () => {
+    // A managed `deniedModels` bars Opus.
     const { current, setModel } = await currentModel(
       cliSettingsReport({ model: "claude-fable-5-2" }),
       "claude-opus-5-5",
     );
-    expect(current).toBe("default");
+    expect(current).toBe("fable");
     expect(setModel).not.toHaveBeenCalled();
   });
 
@@ -463,9 +479,12 @@ describe("the current model under Claude Code's settings report", () => {
       current: "claude-sonnet-4-6",
       sets: [["claude-sonnet-4-6"]],
     },
-  ])("sets the pinned model only where needed for $session", async (scenario) => {
+  ])("sets an ANTHROPIC_MODEL pin only where needed for $session", async (scenario) => {
     const { current, setModel } = await currentModel(
-      cliSettingsReport({ policy: { model: scenario.pin }, model: scenario.runs }),
+      cliSettingsReport({
+        user: { env: { ANTHROPIC_MODEL: scenario.pin } },
+        model: scenario.runs,
+      }),
       scenario.resumedModel,
     );
     expect(current).toBe(scenario.current);
